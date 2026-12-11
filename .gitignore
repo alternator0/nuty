@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+dist/
+models/
+bin/
+*.wav
+*.mp3
+*.mid
+*.pdf
+*.musicxml

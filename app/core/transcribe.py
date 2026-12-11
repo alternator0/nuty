@@ -1,0 +1,392 @@
+"""Cross-platform audio/MIDI/YouTube -> MusicXML + PDF pipeline for Nuty AI."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+from typing import Callable, Optional
+
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "3")
+os.environ.setdefault("TF_ENABLE_ONEDNN_OPTS", "0")
+
+import librosa
+import numpy as np
+import soundfile as sf
+import torch
+
+from app.core.drum_transcriber import transcribe_drums
+from app.core.melody_transcriber import transcribe_melody_fcpe
+from app.core.sheet_builder import midi_to_musicxml, render_pdf
+
+
+APP_ROOT = Path(__file__).resolve().parents[2]
+ROFORMER_MODELS_DIR = APP_ROOT / "models" / "audio_separator"
+
+ROFORMER_6STEM_MODEL = "BS-Roformer-SW.ckpt"
+ROFORMER_VOCALS_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
+ROFORMER_DENOISE_MODEL = "denoise_mel_band_roformer_aufr33_sdr_27.9959.ckpt"
+ROFORMER_DEREVERB_MODEL = "deverb_bs_roformer_8_384dim_10depth.ckpt"
+
+ROFORMER_STEM_MAP = {
+    "piano": "piano",
+    "vocals": "vocals",
+    "drums": "drums",
+    "guitar": "guitar",
+    "violin": "other",
+}
+
+BASIC_PITCH_PRESETS = {
+    "vocals": {"onset_threshold": 0.55, "frame_threshold": 0.35, "minimum_note_length": 100.0, "minimum_frequency": 80.0, "maximum_frequency": 1200.0},
+    "violin": {"onset_threshold": 0.50, "frame_threshold": 0.35, "minimum_note_length": 80.0, "minimum_frequency": 196.0, "maximum_frequency": 3520.0},
+    "guitar": {"onset_threshold": 0.50, "frame_threshold": 0.30, "minimum_note_length": 60.0, "minimum_frequency": 82.0, "maximum_frequency": 1320.0},
+}
+
+
+@dataclass
+class JobConfig:
+    source: str
+    output_base_dir: Path
+    instrument: str = "piano"
+    separate: bool = False
+    restore: bool = False
+    title: str = ""
+    composer: str = ""
+    hand_split: str = "ai"
+    split_pitch: str = "C4"
+    time_sig: str = "4/4"
+    bpm: Optional[float] = None
+    add_chords: bool = False
+    keep_midi: bool = True
+    keep_audio: bool = False
+    device: str = "auto"
+
+
+@dataclass
+class JobResult:
+    output_dir: Path
+    musicxml_path: Path
+    pdf_path: Optional[Path]
+    pdf_message: str
+    midi_path: Optional[Path]
+    saved_audios: list[Path]
+    split_info: str
+
+
+def _subprocess_flags() -> int:
+    if sys.platform == "win32":
+        return getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    return 0
+
+
+def find_ffmpeg() -> Optional[str]:
+    """Locate ffmpeg in local app bin/ folder (Windows portable) or system PATH."""
+    local_bin = APP_ROOT / "bin"
+    for name in ("ffmpeg.exe", "ffmpeg"):
+        candidate = local_bin / name
+        if candidate.exists():
+            return str(candidate)
+    return shutil.which("ffmpeg")
+
+
+def _find_venv_tool(name: str) -> str:
+    scripts_dir = Path(sys.executable).parent
+    for suffix in (".exe", ""):
+        cand = scripts_dir / f"{name}{suffix}"
+        if cand.exists():
+            return str(cand)
+    return shutil.which(name) or name
+
+
+def sanitize_filename(title: str) -> str:
+    cleaned = title.strip()
+    if not cleaned:
+        return f"nuty_{datetime.now().strftime('%Y-%m-%d_%H%M')}"
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
+    return cleaned or f"nuty_{datetime.now().strftime('%Y-%m-%d_%H%M')}"
+
+
+def is_url(source: str) -> bool:
+    low = source.strip().lower()
+    return low.startswith("http://") or low.startswith("https://")
+
+
+def resolve_device(device_arg: str) -> str:
+    if device_arg == "cpu":
+        return "cpu"
+    if device_arg == "cuda":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def run_pipeline(
+    cfg: JobConfig,
+    log: Callable[[str], None] = print,
+    progress: Callable[[float], None] = lambda _: None,
+) -> JobResult:
+    """Execute the full transcription pipeline with progress & log callbacks."""
+    source_str = cfg.source.strip()
+    source_is_url = is_url(source_str)
+    input_path: Optional[Path] = None
+    from_midi = False
+
+    if not source_is_url:
+        input_path = Path(source_str).expanduser().resolve()
+        if not input_path.exists():
+            raise FileNotFoundError(f"Plik nie istnieje: {input_path}")
+        from_midi = input_path.suffix.lower() in {".mid", ".midi"}
+
+    base_name = sanitize_filename(cfg.title)
+    output_dir = cfg.output_base_dir.expanduser().resolve() / base_name
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    musicxml_out = output_dir / f"{base_name}.musicxml"
+    pdf_out = output_dir / f"{base_name}.pdf"
+    midi_out = output_dir / f"{base_name}.mid"
+
+    device = resolve_device(cfg.device)
+    gpu_label = torch.cuda.get_device_name(0) if device == "cuda" else "CPU"
+    log(f"Urządzenie obliczeniowe: {gpu_label}")
+    log(f"Folder wynikowy: {output_dir}")
+    progress(0.05)
+
+    # Ensure local bin/ is on PATH for ffmpeg/ffprobe used by yt-dlp & audio-separator
+    local_bin = APP_ROOT / "bin"
+    if local_bin.exists():
+        os.environ["PATH"] = str(local_bin) + os.pathsep + os.environ.get("PATH", "")
+
+    saved_audios: list[Path] = []
+    saved_midi: Optional[Path] = None
+
+    with tempfile.TemporaryDirectory(prefix="nuty_work_") as tmp:
+        tmp_dir = Path(tmp)
+
+        if from_midi and input_path is not None:
+            tmp_midi = input_path
+            target_wav = None
+            progress(0.55)
+        else:
+            if source_is_url:
+                log("Pobieranie audio z linku (yt-dlp)...")
+                yt_bin = _find_venv_tool("yt-dlp")
+                out_tmpl = str(tmp_dir / "downloaded.%(ext)s")
+                cmd = [
+                    yt_bin, "--no-playlist", "-f", "bestaudio/best",
+                    "-x", "--audio-format", "wav", "--audio-quality", "0",
+                    "--no-warnings", "-o", out_tmpl, source_str,
+                ]
+                res = subprocess.run(cmd, capture_output=True, text=True, creationflags=_subprocess_flags())
+                if res.returncode != 0:
+                    raise RuntimeError(f"Błąd pobierania yt-dlp: {res.stderr.strip() or res.stdout.strip()}")
+                matches = list(tmp_dir.glob("downloaded*.wav")) or list(tmp_dir.glob("downloaded*"))
+                if not matches:
+                    raise RuntimeError("Nie znaleziono pobranego pliku audio.")
+                raw_audio = matches[0]
+            else:
+                assert input_path is not None
+                raw_audio = input_path
+
+            progress(0.12)
+            log("Konwertowanie audio do WAV 44.1 kHz...")
+            wav_path = tmp_dir / "input.wav"
+            ffmpeg = find_ffmpeg()
+            converted = False
+            if ffmpeg:
+                r = subprocess.run(
+                    [ffmpeg, "-y", "-v", "error", "-i", str(raw_audio), "-ar", "44100", "-ac", "2", str(wav_path)],
+                    capture_output=True, text=True, creationflags=_subprocess_flags(),
+                )
+                converted = r.returncode == 0 and wav_path.exists()
+            if not converted:
+                y, sr = librosa.load(str(raw_audio), sr=44100, mono=False)
+                if y.ndim == 1:
+                    y = y[None, :]
+                sf.write(str(wav_path), y.T, sr)
+
+            pre_sep_wav = wav_path
+            if cfg.restore:
+                progress(0.20)
+                pre_sep_wav = _run_restore(wav_path, tmp_dir, log)
+
+            target_wav = pre_sep_wav
+            if cfg.separate:
+                progress(0.38)
+                target_wav = _run_separation(pre_sep_wav, cfg.instrument, tmp_dir, log)
+
+            if cfg.keep_audio:
+                if cfg.separate:
+                    b_out = output_dir / f"{base_name}_przed_izolacja.wav"
+                    a_out = output_dir / f"{base_name}_po_izolacji_{cfg.instrument}.wav"
+                    shutil.copy2(pre_sep_wav, b_out)
+                    shutil.copy2(target_wav, a_out)
+                    saved_audios.extend([b_out, a_out])
+                elif cfg.restore:
+                    b_out = output_dir / f"{base_name}_przed_renowacja.wav"
+                    a_out = output_dir / f"{base_name}_po_renowacji.wav"
+                    shutil.copy2(wav_path, b_out)
+                    shutil.copy2(target_wav, a_out)
+                    saved_audios.extend([b_out, a_out])
+                else:
+                    s_out = output_dir / f"{base_name}_audio.wav"
+                    shutil.copy2(target_wav, s_out)
+                    saved_audios.append(s_out)
+
+            progress(0.55)
+            tmp_midi = tmp_dir / "transcribed.mid"
+            if cfg.instrument == "piano":
+                log(f"Transkrypcja pianina (Transkun v2) na {device.upper()}...")
+                transkun_bin = _find_venv_tool("transkun")
+                res = subprocess.run(
+                    [transkun_bin, str(target_wav), str(tmp_midi), "--device", device],
+                    capture_output=True, text=True, creationflags=_subprocess_flags(),
+                )
+                if res.returncode != 0 or not tmp_midi.exists():
+                    raise RuntimeError(f"Błąd Transkun: {res.stderr.strip()}")
+            elif cfg.instrument == "drums":
+                log("Transkrypcja perkusji...")
+                _, eng = transcribe_drums(target_wav, tmp_midi)
+                log(f"Silnik perkusyjny: {eng}")
+            elif cfg.instrument in ("vocals", "violin"):
+                log(f"Transkrypcja ({cfg.instrument}) modelem TorchFCPE na {device.upper()}...")
+                try:
+                    transcribe_melody_fcpe(target_wav, tmp_midi, instrument=cfg.instrument, device=device)
+                except Exception as exc:
+                    log(f"FCPE nie powiódł się ({exc}), przełączam na Basic Pitch...")
+                    _run_basic_pitch(target_wav, tmp_midi, cfg.instrument)
+            else:
+                log(f"Transkrypcja ({cfg.instrument}) modelem Basic Pitch...")
+                _run_basic_pitch(target_wav, tmp_midi, cfg.instrument)
+
+            if cfg.keep_midi:
+                shutil.copy2(tmp_midi, midi_out)
+                saved_midi = midi_out
+
+        progress(0.78)
+        log("Budowanie zapisu nutowego (MusicXML, podział rąk, akordy)...")
+        _, split_info = midi_to_musicxml(
+            midi_path=tmp_midi,
+            musicxml_path=musicxml_out,
+            instrument_name=cfg.instrument,
+            title=cfg.title.strip(),
+            composer=cfg.composer.strip(),
+            bpm=cfg.bpm,
+            audio_path=target_wav,
+            time_sig=cfg.time_sig,
+            split_pitch=cfg.split_pitch,
+            hand_split=cfg.hand_split,
+            device=device,
+            add_chords=cfg.add_chords,
+        )
+        if split_info:
+            log(f"Zapis nutowy: {split_info}")
+
+        progress(0.90)
+        log("Renderowanie pliku PDF...")
+        pdf_ok, pdf_msg = render_pdf(musicxml_out, pdf_out)
+        if pdf_ok:
+            log(f"Zapisano PDF ({pdf_msg}): {pdf_out.name}")
+        else:
+            log(f"Uwaga — nie wygenerowano PDF: {pdf_msg}")
+
+        progress(1.0)
+        log("Gotowe!")
+
+        return JobResult(
+            output_dir=output_dir,
+            musicxml_path=musicxml_out,
+            pdf_path=pdf_out if pdf_ok else None,
+            pdf_message=pdf_msg,
+            midi_path=saved_midi,
+            saved_audios=saved_audios,
+            split_info=split_info,
+        )
+
+
+def _run_audio_separator(wav_path: Path, model_filename: str, target_stem_keyword: str, out_dir: Path) -> Path:
+    from audio_separator.separator import Separator
+
+    ROFORMER_MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    separator = Separator(
+        output_dir=str(out_dir),
+        output_format="WAV",
+        model_file_dir=str(ROFORMER_MODELS_DIR),
+        log_level=40,
+    )
+    separator.load_model(model_filename=model_filename)
+    output_files = separator.separate(str(wav_path))
+    resolved = [Path(f) if Path(f).is_absolute() else (out_dir / f) for f in output_files]
+    kw = target_stem_keyword.lower()
+    for p in resolved:
+        if f"({kw})" in p.name.lower():
+            return p
+    for p in resolved:
+        if kw in p.name.lower():
+            return p
+    if resolved:
+        return resolved[0]
+    raise RuntimeError(f"audio-separator nie wygenerował ścieżki '{target_stem_keyword}'.")
+
+
+def _run_restore(wav_path: Path, tmp_dir: Path, log: Callable[[str], None]) -> Path:
+    log("Renowacja 1/3: Mel-Band RoFormer De-Noise (odszumianie)...")
+    denoised = _run_audio_separator(wav_path, ROFORMER_DENOISE_MODEL, "dry", tmp_dir / "restore_denoise")
+    log("Renowacja 2/3: BS-RoFormer De-Reverb (usuwanie pogłosu)...")
+    dereverbed = _run_audio_separator(denoised, ROFORMER_DEREVERB_MODEL, "noreverb", tmp_dir / "restore_dereverb")
+
+    y_mono, sr_m = librosa.load(str(dereverbed), sr=22050, mono=True)
+    tuning_st = float(librosa.estimate_tuning(y=y_mono, sr=sr_m))
+    cents = int(round(tuning_st * 100.0))
+    if abs(tuning_st) < 0.12:
+        log(f"Renowacja 3/3: strój w normie ({cents:+d} centów względem A4=440 Hz).")
+        return dereverbed
+
+    log(f"Renowacja 3/3: korekta stroju ({cents:+d} centów → A4=440 Hz)...")
+    y_st, sr = sf.read(str(dereverbed), always_2d=True)
+    shifted = [librosa.effects.pitch_shift(y_st[:, c].astype(np.float32), sr=sr, n_steps=-tuning_st) for c in range(y_st.shape[1])]
+    min_len = min(len(c) for c in shifted)
+    out_wav = tmp_dir / "restored_tuned.wav"
+    sf.write(str(out_wav), np.column_stack([c[:min_len] for c in shifted]), sr)
+    return out_wav
+
+
+def _run_separation(wav_path: Path, instrument: str, tmp_dir: Path, log: Callable[[str], None]) -> Path:
+    stem = ROFORMER_STEM_MAP[instrument]
+    model = ROFORMER_VOCALS_MODEL if instrument == "vocals" else ROFORMER_6STEM_MODEL
+    label = "BS-RoFormer Vocals" if instrument == "vocals" else "BS-RoFormer-SW (6-stem)"
+    log(f"Separacja ścieżek ({label} → {stem})...")
+    return _run_audio_separator(wav_path, model, stem, tmp_dir / "sep_out")
+
+
+def _run_basic_pitch(wav_path: Path, midi_path: Path, instrument: str) -> None:
+    import logging
+
+    root_logger = logging.getLogger()
+    prev_level = root_logger.level
+    root_logger.setLevel(logging.ERROR)
+    try:
+        import basic_pitch
+        from basic_pitch.inference import predict
+    finally:
+        root_logger.setLevel(prev_level)
+
+    onnx_model = Path(basic_pitch.ICASSP_2022_MODEL_PATH).with_suffix(".onnx")
+    model_path = str(onnx_model) if onnx_model.exists() else basic_pitch.ICASSP_2022_MODEL_PATH
+    preset = BASIC_PITCH_PRESETS[instrument]
+    _, midi_data, _ = predict(
+        str(wav_path),
+        model_or_model_path=model_path,
+        onset_threshold=preset["onset_threshold"],
+        frame_threshold=preset["frame_threshold"],
+        minimum_note_length=preset["minimum_note_length"],
+        minimum_frequency=preset["minimum_frequency"],
+        maximum_frequency=preset["maximum_frequency"],
+    )
+    midi_data.write(str(midi_path))
