@@ -29,7 +29,10 @@ from app.core.sheet_builder import midi_to_musicxml, render_pdf
 
 
 APP_ROOT = Path(__file__).resolve().parents[2]
-ROFORMER_MODELS_DIR = APP_ROOT / "models" / "audio_separator"
+if sys.platform == "win32":
+    ROFORMER_MODELS_DIR = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Nuty" / "models" / "audio_separator"
+else:
+    ROFORMER_MODELS_DIR = Path.home() / ".cache" / "nuty" / "models" / "audio_separator"
 
 ROFORMER_6STEM_MODEL = "BS-Roformer-SW.ckpt"
 ROFORMER_VOCALS_MODEL = "model_bs_roformer_ep_317_sdr_12.9755.ckpt"
@@ -137,38 +140,57 @@ def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
         raise JobCancelledError("Przerwano przez użytkownika.")
 
 
+def _kill_process_tree(proc: subprocess.Popen) -> None:
+    """Terminate a subprocess and all its children cleanly on Windows and Linux."""
+    if proc.poll() is not None:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                creationflags=_subprocess_flags(),
+                timeout=5,
+            )
+            return
+        except Exception:
+            pass
+    proc.terminate()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+
+
 def _run_cancellable(
     cmd: list[str],
     cancel_event: Optional[threading.Event] = None,
     env: Optional[dict] = None,
 ) -> subprocess.CompletedProcess:
-    """Run a subprocess while polling cancel_event so Cancel kills it immediately."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        env=env,
-        creationflags=_subprocess_flags(),
-    )
-    try:
-        while proc.poll() is None:
-            if cancel_event is not None and cancel_event.is_set():
-                proc.terminate()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                raise JobCancelledError("Przerwano przez użytkownika.")
-            time.sleep(0.15)
-        stdout, stderr = proc.communicate()
-        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
-    except JobCancelledError:
-        raise
-    except Exception:
-        if proc.poll() is None:
-            proc.kill()
-        raise
+    """Run a subprocess with temp-file output (zero pipe deadlocks) and instant cancellation."""
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as f_out, \
+         tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as f_err:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=f_out,
+            stderr=f_err,
+            env=env,
+            creationflags=_subprocess_flags(),
+        )
+        try:
+            while proc.poll() is None:
+                if cancel_event is not None and cancel_event.is_set():
+                    _kill_process_tree(proc)
+                    raise JobCancelledError("Przerwano przez użytkownika.")
+                time.sleep(0.12)
+            f_out.seek(0)
+            f_err.seek(0)
+            return subprocess.CompletedProcess(cmd, proc.returncode, f_out.read(), f_err.read())
+        except JobCancelledError:
+            raise
+        except Exception:
+            _kill_process_tree(proc)
+            raise
 
 
 def run_pipeline(
@@ -227,7 +249,10 @@ def run_pipeline(
                 ffmpeg_path = find_ffmpeg()
                 out_tmpl = str(tmp_dir / "downloaded.%(ext)s")
                 cmd = [
-                    yt_bin, "--no-playlist", "-f", "bestaudio/best",
+                    yt_bin, "--no-playlist",
+                    "--force-ipv4",
+                    "--extractor-args", "youtube:player_client=android_vr,android,ios,web",
+                    "-f", "bestaudio/best",
                     "-x", "--audio-format", "wav", "--audio-quality", "0",
                     "--no-warnings",
                 ]

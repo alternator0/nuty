@@ -11,6 +11,9 @@ if ! command -v makensis >/dev/null 2>&1; then
 fi
 
 mkdir -p "${ROOT_DIR}/dist"
+echo "1/2 Kompilowanie natywnego launchera Nuty.exe..."
+makensis "${SCRIPT_DIR}/NutyLauncher.nsi"
+echo "2/2 Kompilowanie instalatora NutySetup.exe..."
 makensis "${SCRIPT_DIR}/NutySetup.nsi"
 echo ""
 echo "Gotowe! Instalator Windows: ${ROOT_DIR}/dist/NutySetup.exe"

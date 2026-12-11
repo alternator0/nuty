@@ -568,6 +568,17 @@ def _postprocess_musicxml(
 
 
 def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -> list[pretty_midi.Note]:
+    """
+    Clean and beat-align MIDI notes before MuseScore import so expressive rubato
+    never explodes into 1/128, 1/64, 1/32 rest spam or messy multi-voice clutter:
+    - Keeps 100% of musical notes (never drops notes or ornaments).
+    - Groups rolled-chord staggers (<= 35ms for distinct pitches, <= 12ms same pitch).
+    - Snaps chord onsets & durations cleanly to 1/16 beat (allowing 1/32 only for
+      genuinely fast runs/ornaments where consecutive onsets are < 0.19 beats apart).
+    - Strictly prevents overlap between consecutive slices in the same hand ->
+      guarantees 1 clean voice per staff (zero Voice 2/6 stacked rests!).
+    - Bridges tiny accidental gaps (<= 0.25 beat) into clean note values.
+    """
     if not notes:
         return []
     copied = [
@@ -590,31 +601,51 @@ def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -
         else:
             slices.append([n])
 
-    beat_sec = 60.0 / max(bpm, 60.0)
-    max_bridge_gap = min(0.055, beat_sec * 0.14)
+    beat_sec = 60.0 / max(bpm, 40.0)
+    raw_starts_b = [grp[0].start / beat_sec for grp in slices]
+    n_slices = len(slices)
+
+    # Adaptive beat snap: 1/16 (0.25) normally, 1/32 (0.125) only for genuine fast runs
+    snapped_starts_b: list[float] = []
+    for i, sb in enumerate(raw_starts_b):
+        prev_gap = (sb - raw_starts_b[i - 1]) if i > 0 else 9.0
+        next_gap = (raw_starts_b[i + 1] - sb) if i + 1 < n_slices else 9.0
+        step = 0.125 if min(prev_gap, next_gap) < 0.19 else 0.25
+        q_start = round(sb / step) * step
+        if snapped_starts_b and q_start <= snapped_starts_b[-1]:
+            # Preserve fast run separation without colliding onto previous slice
+            q_start = snapped_starts_b[-1] + 0.125
+        snapped_starts_b.append(q_start)
 
     cleaned: list[pretty_midi.Note] = []
-    n_slices = len(slices)
     for i, grp in enumerate(slices):
-        slice_start = grp[0].start
-        next_start = slices[i + 1][0].start if i + 1 < n_slices else None
-        slice_end = max(slice_start + 0.04, max(n.end for n in grp))
+        sb = snapped_starts_b[i]
+        next_sb = snapped_starts_b[i + 1] if i + 1 < n_slices else None
 
-        if next_start is not None:
-            if slice_end > next_start:
-                slice_end = max(slice_start + 0.02, next_start)
+        # Use 70th-percentile release time of the chord slice in beats
+        raw_ends_b = sorted(n.end / beat_sec for n in grp)
+        eb_raw = raw_ends_b[int(len(raw_ends_b) * 0.7)]
+        step = 0.125 if (next_sb is not None and (next_sb - sb) < 0.25) else 0.25
+        eb = max(sb + step, round(eb_raw / step) * step)
+
+        if next_sb is not None:
+            if eb > next_sb:
+                eb = max(sb + 0.125, next_sb)
             else:
-                gap = next_start - slice_end
-                if 0.0 < gap <= max_bridge_gap:
-                    slice_end = next_start
+                gap_b = next_sb - eb
+                # Bridge tiny <= 1/16th rest gaps so MuseScore doesn't spam micro-rests
+                if 0.0 < gap_b <= 0.25:
+                    eb = next_sb
 
+        start_s = sb * beat_sec
+        end_s = max(start_s + 0.02, eb * beat_sec)
         for n in grp:
             cleaned.append(
                 pretty_midi.Note(
                     velocity=n.velocity,
                     pitch=n.pitch,
-                    start=slice_start,
-                    end=slice_end,
+                    start=start_s,
+                    end=end_s,
                 )
             )
     return cleaned

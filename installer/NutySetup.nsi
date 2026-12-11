@@ -3,7 +3,7 @@
 
 !include "MUI2.nsh"
 
-Name "Nuty 1.0.1"
+Name "Nuty 1.0.2"
 OutFile "..\dist\NutySetup.exe"
 Unicode True
 InstallDir "$PROGRAMFILES32\Nuty"
@@ -24,6 +24,7 @@ RequestExecutionLevel admin
 
 Section "Nuty" SecMain
     SetOutPath "$INSTDIR"
+    File "..\dist\Nuty.exe"
     File "..\pyproject.toml"
     File "..\version.json"
     File "uninstall_windows.ps1"

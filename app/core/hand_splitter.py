@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import math
+import os
+import sys
 import tempfile
 from pathlib import Path
 
 import pretty_midi
 
 
-DEFAULT_CHECKPOINT_DIR = Path(__file__).resolve().parents[2] / "models" / "piano_hand_assignment"
+def _default_models_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Nuty" / "models"
+    else:
+        base = Path.home() / ".cache" / "nuty" / "models"
+    return base / "piano_hand_assignment"
+
+
+DEFAULT_CHECKPOINT_DIR = _default_models_dir()
 
 
 def _group_chord_slices(

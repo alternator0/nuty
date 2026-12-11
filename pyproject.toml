@@ -1,10 +1,11 @@
 [project]
 name = "nuty-desktop"
-version = "1.0.0"
+version = "1.0.2"
 description = "Lokalna aplikacja AI zamieniająca muzykę (MP3/WAV/MIDI/YouTube) na nuty PDF + MusicXML"
 requires-python = ">=3.11,<3.12"
 dependencies = [
     "customtkinter>=5.2.2",
+    "windnd>=1.0.7; sys_platform == 'win32'",
     "audio-separator>=0.45.0",
     "transkun>=2.0.1",
     "torchfcpe>=0.0.4",

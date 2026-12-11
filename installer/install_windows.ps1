@@ -111,17 +111,16 @@ $venvPython = "$venvDir\Scripts\python.exe"
 $hasNvidia = Test-NvidiaGpu
 if ($hasNvidia) {
     Write-Host "[4/6] Instalacja PyTorch CUDA 12.4 + modeli AI..." -ForegroundColor Green
-    $torchIndex = "https://download.pytorch.org/whl/cu124"
+    & $uvExe pip install --no-cache --python $venvPython --index-url "https://download.pytorch.org/whl/cu124" `
+        "torch==2.6.0+cu124" "torchaudio==2.6.0+cu124"
 } else {
     Write-Host "[4/6] Brak karty NVIDIA - instalacja lekkiej wersji PyTorch CPU + modeli AI..." -ForegroundColor Yellow
-    $torchIndex = "https://download.pytorch.org/whl/cpu"
+    & $uvExe pip install --no-cache --python $venvPython --index-url "https://download.pytorch.org/whl/cpu" `
+        "torch==2.6.0+cpu" "torchaudio==2.6.0+cpu"
 }
 
-& $uvExe pip install --no-cache --python $venvPython --index-url $torchIndex --extra-index-url https://pypi.org/simple `
-    torch==2.6.0 torchaudio==2.6.0 "setuptools<81"
-
 & $uvExe pip install --no-cache --no-upgrade --python $venvPython `
-    customtkinter audio-separator transkun torchfcpe onnxruntime music21 pretty-midi mido librosa soundfile pydub resampy mir-eval rich yt-dlp huggingface-hub
+    "setuptools<81" customtkinter windnd audio-separator transkun torchfcpe onnxruntime music21 pretty-midi mido librosa soundfile pydub resampy mir-eval rich yt-dlp huggingface-hub
 
 & $uvExe pip install --no-cache --no-deps --python $venvPython `
     basic-pitch "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip"
@@ -163,15 +162,8 @@ if (-not (Test-Path $ffmpegExe)) {
     }
 }
 
-# 6. Create silent launcher, shortcuts with custom icon, and Uninstall registration
+# 6. Create shortcuts pointing directly to Nuty.exe (so "Open file location" opens InstallDir!)
 Write-Host "[6/6] Tworzenie skrotow (Pulpit, Menu Start) i deinstalatora..." -ForegroundColor Yellow
-
-$vbsLauncher = "$InstallDir\Nuty.vbs"
-@"
-Set WshShell = CreateObject("WScript.Shell")
-WshShell.CurrentDirectory = "$InstallDir"
-WshShell.Run """$InstallDir\.venv\Scripts\pythonw.exe"" ""$InstallDir\app\main.py""", 0, False
-"@ | Set-Content -Path $vbsLauncher -Encoding ASCII
 
 $uninstallBat = "$InstallDir\Odinstaluj_Nuty.bat"
 @"
@@ -180,13 +172,19 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0uninstall_windows.
 "@ | Set-Content -Path $uninstallBat -Encoding ASCII
 
 $iconPath = "$InstallDir\assets\icon.ico"
+$nutyExe = "$InstallDir\Nuty.exe"
 $WshShell = New-Object -ComObject WScript.Shell
 
 # Desktop shortcut
 $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Nuty.lnk"
 $sc = $WshShell.CreateShortcut($desktopLnk)
-$sc.TargetPath = "wscript.exe"
-$sc.Arguments = """$vbsLauncher"""
+if (Test-Path $nutyExe) {
+    $sc.TargetPath = $nutyExe
+    $sc.Arguments = ""
+} else {
+    $sc.TargetPath = "$InstallDir\.venv\Scripts\pythonw.exe"
+    $sc.Arguments = """$InstallDir\app\main.py"""
+}
 $sc.WorkingDirectory = $InstallDir
 if (Test-Path $iconPath) { $sc.IconLocation = "$iconPath,0" }
 $sc.Description = "Nuty"
@@ -203,8 +201,8 @@ try {
 
 $startLnk = Join-Path $startDir "Nuty.lnk"
 $sc2 = $WshShell.CreateShortcut($startLnk)
-$sc2.TargetPath = "wscript.exe"
-$sc2.Arguments = """$vbsLauncher"""
+$sc2.TargetPath = $sc.TargetPath
+$sc2.Arguments = $sc.Arguments
 $sc2.WorkingDirectory = $InstallDir
 if (Test-Path $iconPath) { $sc2.IconLocation = "$iconPath,0" }
 $sc2.Save()
@@ -230,7 +228,7 @@ try {
     New-Item -Path $regPath -Force | Out-Null
 }
 Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Nuty"
-Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.0.1"
+Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.0.2"
 Set-ItemProperty -Path $regPath -Name "Publisher" -Value "Konrad Fraczek"
 Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $InstallDir
 if (Test-Path $iconPath) { Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value $iconPath }

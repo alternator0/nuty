@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import subprocess
 import sys
@@ -128,13 +129,18 @@ def _open_path(path: Path) -> None:
 
 class NutyApp(ctk.CTk):
     def __init__(self) -> None:
+        if sys.platform == "win32":
+            try:
+                ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("KonradFraczek.Nuty.App")
+            except Exception:
+                pass
         super().__init__()
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
 
         self.meta = load_meta()
-        self.version = self.meta.get("version", "1.0.1")
+        self.version = self.meta.get("version", "1.0.2")
         self.title("Nuty")
         self.geometry("760x760")
         self.minsize(680, 680)
@@ -145,7 +151,30 @@ class NutyApp(ctk.CTk):
         self.cancel_event: Optional[threading.Event] = None
 
         self._build_ui()
+        self._setup_drag_and_drop()
         self.after(1500, lambda: self._check_updates(silent=True))
+
+    def _setup_drag_and_drop(self) -> None:
+        """Enable dropping MP3/WAV/MIDI files directly onto the window on Windows."""
+        if sys.platform != "win32":
+            return
+        try:
+            import windnd
+
+            def _on_drop(files: list[bytes]) -> None:
+                if not files:
+                    return
+                raw = files[0]
+                try:
+                    path_str = raw.decode("utf-8")
+                except UnicodeDecodeError:
+                    path_str = raw.decode("mbcs", errors="replace")
+                if path_str:
+                    self.after(0, lambda p=path_str: self.source_var.set(p))
+
+            windnd.hook_dropfiles(self, func=_on_drop)
+        except Exception:
+            pass
 
     def _apply_window_icon(self) -> None:
         assets = APP_ROOT / "assets"
@@ -237,7 +266,7 @@ class NutyApp(ctk.CTk):
         self.source_entry = ctk.CTkEntry(
             src_frame,
             textvariable=self.source_var,
-            placeholder_text="Wybierz plik z dysku albo wklej link https://youtube.com/...",
+            placeholder_text="Przeciągnij plik tutaj, wybierz z dysku albo wklej link YouTube...",
         )
         self.source_entry.grid(row=1, column=0, padx=(12, 6), pady=(0, 12), sticky="ew")
         ctk.CTkButton(src_frame, text="Wybierz plik...", width=130, command=self._pick_file).grid(
