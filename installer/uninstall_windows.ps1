@@ -1,31 +1,41 @@
 #Requires -Version 5.1
 param(
-    [string]$InstallDir = "$env:LOCALAPPDATA\Nuty"
+    [string]$InstallDir = "${env:ProgramFiles(x86)}\Nuty"
 )
 
 $ErrorActionPreference = "SilentlyContinue"
 
 Write-Host "=============================================" -ForegroundColor Cyan
-Write-Host "   Deinstalator Nuty AI" -ForegroundColor Cyan
+Write-Host "   Deinstalator Nuty" -ForegroundColor Cyan
 Write-Host "=============================================" -ForegroundColor Cyan
 
-# Remove Desktop shortcut
-$desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) "Nuty AI.lnk"
-if (Test-Path $desktopLnk) { Remove-Item $desktopLnk -Force }
+# Remove Desktop shortcuts (current and legacy name)
+foreach ($name in @("Nuty.lnk", "Nuty AI.lnk")) {
+    $desktopLnk = Join-Path ([Environment]::GetFolderPath("Desktop")) $name
+    if (Test-Path $desktopLnk) { Remove-Item $desktopLnk -Force }
+}
 
-# Remove Start Menu folder
-$startDir = Join-Path ([Environment]::GetFolderPath("Programs")) "Nuty AI"
-if (Test-Path $startDir) { Remove-Item $startDir -Recurse -Force }
+# Remove Start Menu folders (common & user)
+foreach ($root in @([Environment]::GetFolderPath("CommonPrograms"), [Environment]::GetFolderPath("Programs"))) {
+    foreach ($folder in @("Nuty", "Nuty AI")) {
+        $startDir = Join-Path $root $folder
+        if (Test-Path $startDir) { Remove-Item $startDir -Recurse -Force }
+    }
+}
 
-# Remove Windows Uninstall registry entry
-$regPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NutyAI"
-if (Test-Path $regPath) { Remove-Item $regPath -Recurse -Force }
+# Remove Windows Uninstall registry entries
+foreach ($regPath in @(
+    "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Nuty",
+    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\Nuty",
+    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\NutyAI"
+)) {
+    if (Test-Path $regPath) { Remove-Item $regPath -Recurse -Force }
+}
 
-# Remove installation directory (via detached cmd if script is running from inside InstallDir)
 $resolvedDir = (Resolve-Path $InstallDir).Path
 if ($resolvedDir -and (Test-Path $resolvedDir)) {
     Write-Host "Usuwanie folderu: $resolvedDir" -ForegroundColor Yellow
     Start-Process -FilePath "cmd.exe" -ArgumentList "/c ping 127.0.0.1 -n 3 > nul & rmdir /s /q `"$resolvedDir`"" -WindowStyle Hidden
 }
 
-Write-Host "Nuty AI zostalo odinstalowane." -ForegroundColor Green
+Write-Host "Program Nuty zostal odinstalowany." -ForegroundColor Green

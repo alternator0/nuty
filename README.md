@@ -1,10 +1,9 @@
-# Nuty — Muzyka na Nuty (AI)
+# Nuty
 
 > [!IMPORTANT]
-> **Wymaganie wstępne — MuseScore 3:**
-> Do automatycznego generowania plików **PDF** oraz wygodnego otwierania i poprawiania wygenerowanych nut `.musicxml` wymagany jest darmowy program **MuseScore 3** (zalecana wersja **3.6.2**):
-> - Pobierz MuseScore 3 (Windows / macOS / Linux): [MuseScore 3.6.2 (GitHub Releases)](https://github.com/musescore/MuseScore/releases/tag/v3.6.2)
-> - Strona główna MuseScore: [musescore.org/pl/download](https://musescore.org/pl/download)
+> **Wymaganie wstępne — MuseScore Studio:**
+> Do automatycznego generowania plików **PDF** oraz wygodnego otwierania i poprawiania wygenerowanych nut `.musicxml` wymagany jest darmowy, otwarty program **MuseScore Studio** (obsługiwane jest najnowsze MuseScore Studio 4 oraz MuseScore 3):
+> - Pobierz MuseScore Studio (Windows / macOS / Linux): [musescore.org/pl/download](https://musescore.org/pl/download)
 >
 > *(Bez MuseScore aplikacja nadal wygeneruje pliki `.musicxml` oraz `.mid`, ale nie wyrenderuje automatycznie `.pdf`).*
 
@@ -46,7 +45,7 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 | Transkrypcja gitary | **Spotify Basic Pitch** (ONNX) | [github.com/spotify/basic-pitch](https://github.com/spotify/basic-pitch) |
 | Separacja instrumentów (6-stem / wokal) | **BS-RoFormer-SW** & **BS-RoFormer Vocals** (`audio-separator`) | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
 | Renowacja nagrań (De-Noise / De-Reverb) | **Mel-Band RoFormer De-Noise** & **BS-RoFormer De-Reverb** | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
-| Skład nut (MusicXML + PDF) | **MuseScore 3** + **music21** | [musescore.org](https://musescore.org) |
+| Skład nut (MusicXML + PDF) | **MuseScore Studio** + **music21** | [musescore.org/pl/download](https://musescore.org/pl/download) |
 | Pobieranie audio z YouTube | **yt-dlp** | [github.com/yt-dlp/yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 | Interfejs graficzny i audio | **CustomTkinter**, **PyTorch**, **FFmpeg**, **librosa** | Open-Source |
 
@@ -54,11 +53,12 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 
 ## Instalacja na Windowsie (10 / 11)
 
-1. Zainstaluj darmowy **[MuseScore 3.6.2](https://github.com/musescore/MuseScore/releases/tag/v3.6.2)**.
-2. Uruchom instalator **`NutySetup.exe`** (nie wymaga uprawnień administratora):
-   - instalator sam pobierze przenośne `uv`, Pythona 3.11, `ffmpeg` oraz PyTorch (automatycznie dobierze wersję **CUDA** dla kart NVIDIA lub **CPU**),
-   - utworzy skrót **Nuty AI** na Pulpicie i w Menu Start.
-3. **Odinstalowanie:** przez **Ustawienia Windows → Aplikacje → Nuty AI** albo skrót **Odinstaluj Nuty AI** w Menu Start.
+1. Zainstaluj darmowy **[MuseScore Studio](https://musescore.org/pl/download)**.
+2. Uruchom instalator **`NutySetup.exe`**:
+   - instaluje aplikację domyślnie w `C:\Program Files (x86)\Nuty`,
+   - sam pobiera przenośne `uv`, Pythona 3.11, `ffmpeg` oraz PyTorch (automatycznie wykrywa kartę **NVIDIA CUDA** lub instaluje wersję **CPU**),
+   - tworzy skrót **Nuty** na Pulpicie i w Menu Start.
+3. **Odinstalowanie:** przez **Ustawienia Windows → Aplikacje → Nuty** albo skrót **Odinstaluj Nuty** w Menu Start.
 
 ---
 

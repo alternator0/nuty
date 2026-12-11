@@ -97,6 +97,12 @@ def apply_update(update_info: dict, log: Callable[[str], None] = print) -> None:
             shutil.rmtree(dst_app)
         shutil.copytree(src_root / "app", dst_app)
 
+        if (src_root / "assets").exists():
+            dst_assets = APP_ROOT / "assets"
+            if dst_assets.exists():
+                shutil.rmtree(dst_assets)
+            shutil.copytree(src_root / "assets", dst_assets)
+
         for fname in ("pyproject.toml", "version.json"):
             src_f = src_root / fname
             if src_f.exists():

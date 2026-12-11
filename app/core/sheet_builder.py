@@ -191,13 +191,14 @@ def find_musescore() -> Optional[str]:
 
 
 def _run_mscore(mscore_bin: str, args: list[str], tmp_dir: Path, timeout: int = 90) -> subprocess.CompletedProcess:
-    """Run MuseScore headless on Windows or Linux without hanging."""
+    """Run MuseScore 3 or MuseScore Studio 4 headless on Windows or Linux."""
     is_ms4 = "4" in Path(mscore_bin).name
     env = os.environ.copy()
 
     if sys.platform == "win32":
         if is_ms4:
-            cmd = [mscore_bin, "-f", *args]
+            # MuseScore Studio 4 uses clean '-o out in' without legacy v3 flags
+            cmd = [mscore_bin, *args]
         else:
             cfg_dir = tmp_dir / "ms_cfg"
             cfg_dir.mkdir(parents=True, exist_ok=True)
@@ -209,7 +210,7 @@ def _run_mscore(mscore_bin: str, args: list[str], tmp_dir: Path, timeout: int = 
         env["HOME"] = str(tmp_dir)
         env["XDG_RUNTIME_DIR"] = str(tmp_dir)
         if is_ms4:
-            cmd = [mscore_bin, "-f", *args]
+            cmd = [mscore_bin, *args]
         else:
             cmd = [mscore_bin, "-s", "-m", "-w", "-F", "-f", "-c", str(cfg_dir), *args]
 
@@ -693,15 +694,28 @@ def midi_to_musicxml(
     if instrument_name == "piano":
         split_midi = parse_pitch(split_pitch)
         if hand_split == "ai":
-            rh_notes, lh_notes, stats = split_hands_ai(midi_path, device=device)
-            _apply_shift(rh_notes)
-            _apply_shift(lh_notes)
-            conf_pct = round(stats.get("mean_confidence", 0.0) * 100, 1)
-            split_info = f"Model AI (pewność {conf_pct}%)"
+            try:
+                rh_notes, lh_notes, stats = split_hands_ai(midi_path, device=device)
+                _apply_shift(rh_notes)
+                _apply_shift(lh_notes)
+                conf_pct = round(stats.get("mean_confidence", 0.0) * 100, 1)
+                split_info = f"Model AI (pewność {conf_pct}%)"
+            except Exception as exc:
+                _apply_shift(all_notes)
+                try:
+                    rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
+                    split_info = f"Algorytm Viterbi (fallback po błędzie AI: {exc})"
+                except Exception:
+                    rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
+                    split_info = f"Stały próg {split_pitch.upper()} (fallback po błędzie AI)"
         elif hand_split == "viterbi":
             _apply_shift(all_notes)
-            rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
-            split_info = "Algorytm Viterbi"
+            try:
+                rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
+                split_info = "Algorytm Viterbi"
+            except Exception:
+                rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
+                split_info = f"Stały próg {split_pitch.upper()} (fallback po błędzie Viterbi)"
         else:
             _apply_shift(all_notes)
             rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)

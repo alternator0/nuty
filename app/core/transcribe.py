@@ -8,6 +8,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -126,12 +128,57 @@ def resolve_device(device_arg: str) -> str:
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+class JobCancelledError(Exception):
+    """Raised when the user cancels a running transcription job."""
+
+
+def _check_cancel(cancel_event: Optional[threading.Event]) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise JobCancelledError("Przerwano przez użytkownika.")
+
+
+def _run_cancellable(
+    cmd: list[str],
+    cancel_event: Optional[threading.Event] = None,
+    env: Optional[dict] = None,
+) -> subprocess.CompletedProcess:
+    """Run a subprocess while polling cancel_event so Cancel kills it immediately."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=env,
+        creationflags=_subprocess_flags(),
+    )
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                raise JobCancelledError("Przerwano przez użytkownika.")
+            time.sleep(0.15)
+        stdout, stderr = proc.communicate()
+        return subprocess.CompletedProcess(cmd, proc.returncode, stdout, stderr)
+    except JobCancelledError:
+        raise
+    except Exception:
+        if proc.poll() is None:
+            proc.kill()
+        raise
+
+
 def run_pipeline(
     cfg: JobConfig,
     log: Callable[[str], None] = print,
     progress: Callable[[float], None] = lambda _: None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> JobResult:
-    """Execute the full transcription pipeline with progress & log callbacks."""
+    """Execute the full transcription pipeline with progress, log & cancellation support."""
+    _check_cancel(cancel_event)
     source_str = cfg.source.strip()
     source_is_url = is_url(source_str)
     input_path: Optional[Path] = None
@@ -174,15 +221,20 @@ def run_pipeline(
             progress(0.55)
         else:
             if source_is_url:
+                _check_cancel(cancel_event)
                 log("Pobieranie audio z linku (yt-dlp)...")
                 yt_bin = _find_venv_tool("yt-dlp")
+                ffmpeg_path = find_ffmpeg()
                 out_tmpl = str(tmp_dir / "downloaded.%(ext)s")
                 cmd = [
                     yt_bin, "--no-playlist", "-f", "bestaudio/best",
                     "-x", "--audio-format", "wav", "--audio-quality", "0",
-                    "--no-warnings", "-o", out_tmpl, source_str,
+                    "--no-warnings",
                 ]
-                res = subprocess.run(cmd, capture_output=True, text=True, creationflags=_subprocess_flags())
+                if ffmpeg_path:
+                    cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
+                cmd.extend(["-o", out_tmpl, source_str])
+                res = _run_cancellable(cmd, cancel_event=cancel_event)
                 if res.returncode != 0:
                     raise RuntimeError(f"Błąd pobierania yt-dlp: {res.stderr.strip() or res.stdout.strip()}")
                 matches = list(tmp_dir.glob("downloaded*.wav")) or list(tmp_dir.glob("downloaded*"))
@@ -193,15 +245,16 @@ def run_pipeline(
                 assert input_path is not None
                 raw_audio = input_path
 
+            _check_cancel(cancel_event)
             progress(0.12)
             log("Konwertowanie audio do WAV 44.1 kHz...")
             wav_path = tmp_dir / "input.wav"
             ffmpeg = find_ffmpeg()
             converted = False
             if ffmpeg:
-                r = subprocess.run(
+                r = _run_cancellable(
                     [ffmpeg, "-y", "-v", "error", "-i", str(raw_audio), "-ar", "44100", "-ac", "2", str(wav_path)],
-                    capture_output=True, text=True, creationflags=_subprocess_flags(),
+                    cancel_event=cancel_event,
                 )
                 converted = r.returncode == 0 and wav_path.exists()
             if not converted:
@@ -212,11 +265,13 @@ def run_pipeline(
 
             pre_sep_wav = wav_path
             if cfg.restore:
+                _check_cancel(cancel_event)
                 progress(0.20)
                 pre_sep_wav = _run_restore(wav_path, tmp_dir, log)
 
             target_wav = pre_sep_wav
             if cfg.separate:
+                _check_cancel(cancel_event)
                 progress(0.38)
                 target_wav = _run_separation(pre_sep_wav, cfg.instrument, tmp_dir, log)
 
@@ -238,14 +293,15 @@ def run_pipeline(
                     shutil.copy2(target_wav, s_out)
                     saved_audios.append(s_out)
 
+            _check_cancel(cancel_event)
             progress(0.55)
             tmp_midi = tmp_dir / "transcribed.mid"
             if cfg.instrument == "piano":
                 log(f"Transkrypcja pianina (Transkun v2) na {device.upper()}...")
                 transkun_bin = _find_venv_tool("transkun")
-                res = subprocess.run(
+                res = _run_cancellable(
                     [transkun_bin, str(target_wav), str(tmp_midi), "--device", device],
-                    capture_output=True, text=True, creationflags=_subprocess_flags(),
+                    cancel_event=cancel_event,
                 )
                 if res.returncode != 0 or not tmp_midi.exists():
                     raise RuntimeError(f"Błąd Transkun: {res.stderr.strip()}")
@@ -268,6 +324,7 @@ def run_pipeline(
                 shutil.copy2(tmp_midi, midi_out)
                 saved_midi = midi_out
 
+        _check_cancel(cancel_event)
         progress(0.78)
         log("Budowanie zapisu nutowego (MusicXML, podział rąk, akordy)...")
         _, split_info = midi_to_musicxml(
@@ -287,6 +344,7 @@ def run_pipeline(
         if split_info:
             log(f"Zapis nutowy: {split_info}")
 
+        _check_cancel(cancel_event)
         progress(0.90)
         log("Renderowanie pliku PDF...")
         pdf_ok, pdf_msg = render_pdf(musicxml_out, pdf_out)

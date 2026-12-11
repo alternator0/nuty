@@ -1,14 +1,16 @@
-; NSIS Installer Script for Nuty AI (Windows 10/11)
+; NSIS Installer Script for Nuty (Windows 10/11)
 ; Compile on Linux with: makensis installer/NutySetup.nsi
 
 !include "MUI2.nsh"
 
-Name "Nuty AI 1.0.0"
+Name "Nuty 1.0.1"
 OutFile "..\dist\NutySetup.exe"
 Unicode True
-InstallDir "$LOCALAPPDATA\Nuty"
-RequestExecutionLevel user
+InstallDir "$PROGRAMFILES32\Nuty"
+RequestExecutionLevel admin
 
+!define MUI_ICON "..\assets\icon.ico"
+!define MUI_UNICON "..\assets\icon.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
@@ -20,7 +22,7 @@ RequestExecutionLevel user
 
 !insertmacro MUI_LANGUAGE "Polish"
 
-Section "Nuty AI" SecMain
+Section "Nuty" SecMain
     SetOutPath "$INSTDIR"
     File "..\pyproject.toml"
     File "..\version.json"
@@ -29,26 +31,36 @@ Section "Nuty AI" SecMain
     SetOutPath "$INSTDIR\app"
     File /r "..\app\*.py"
 
+    SetOutPath "$INSTDIR\assets"
+    File "..\assets\icon.ico"
+    File "..\assets\icon.png"
+    File "..\assets\icon.svg"
+
     SetOutPath "$INSTDIR\installer"
     File "install_windows.ps1"
     File "uninstall_windows.ps1"
 
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 
-    ; Run PowerShell setup to install uv, Python 3.11, PyTorch (CUDA/CPU), AI models, ffmpeg & shortcuts
-    DetailPrint "Instalowanie srodowiska Python 3.11 i modeli AI (moze potrwac kilka minut)..."
+    DetailPrint "Instalowanie srodowiska Python 3.11, PyTorch, modeli AI i ffmpeg..."
     ExecWait 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\installer\install_windows.ps1" -InstallDir "$INSTDIR" -SourceDir "$INSTDIR"' $0
     ${If} $0 != 0
         MessageBox MB_ICONEXCLAMATION "Instalacja zakonczyla sie kodem $0. Sprawdz polaczenie z internetem."
     ${EndIf}
 
-    ; Point Windows Apps & Features uninstall string to native NSIS Uninstall.exe
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NutyAI" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nuty" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+    WriteRegStr HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nuty" "DisplayIcon" "$INSTDIR\assets\icon.ico"
 SectionEnd
 
 Section "Uninstall"
+    Delete "$DESKTOP\Nuty.lnk"
     Delete "$DESKTOP\Nuty AI.lnk"
+    RMDir /r "$SMPROGRAMS\Nuty"
     RMDir /r "$SMPROGRAMS\Nuty AI"
+    SetShellVarContext all
+    RMDir /r "$SMPROGRAMS\Nuty"
+    DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nuty"
+    DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\Nuty"
     DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\NutyAI"
     RMDir /r "$INSTDIR"
 SectionEnd
