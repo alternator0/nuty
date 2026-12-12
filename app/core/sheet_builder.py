@@ -10,7 +10,7 @@ import sys
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import librosa
 import music21
@@ -651,14 +651,93 @@ def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -
     return cleaned
 
 
+def _parse_time_sig(time_sig: str) -> Optional[tuple[int, int]]:
+    """Parse '4/4', '3/4', '6/8', '2/4' -> (num, den), or None for 'auto'."""
+    ts = (time_sig or "auto").strip().lower()
+    if not ts or ts in ("auto", "automatyczne"):
+        return None
+    if "/" in ts:
+        parts = ts.split("/", 1)
+        if parts[0].strip().isdigit() and parts[1].strip().isdigit():
+            num, den = int(parts[0].strip()), int(parts[1].strip())
+            if 1 <= num <= 16 and den in (2, 4, 8, 16):
+                return (num, den)
+    return None
+
+
+def _build_pll_warp(
+    notes: list[pretty_midi.Note],
+    est_bpm: float,
+) -> tuple[Callable[[float], float], float]:
+    """Phase-Locked Loop (PLL) tracker eliminating live tempo drift across a song.
+
+    Returns (warp_time_fn, exact_target_bpm). Maps the first note to t = 0.0 and
+    tracks subtle human tempo breathing (+/-15%) onto a rock-solid beat grid.
+    """
+    if len(notes) < 12:
+        t0 = min(n.start for n in notes) if notes else 0.0
+        return (lambda t: max(0.0, t - t0)), est_bpm
+
+    sorted_notes = sorted(notes, key=lambda n: (n.start, n.pitch))
+    onsets = [sorted_notes[0].start]
+    for n in sorted_notes[1:]:
+        if n.start - onsets[-1] >= 0.04:
+            onsets.append(n.start)
+
+    if len(onsets) < 8:
+        t0 = onsets[0]
+        return (lambda t: max(0.0, t - t0)), est_bpm
+
+    iois = np.diff(onsets)
+    expected_8th = 60.0 / (max(est_bpm, 40.0) * 2.0)
+    valid_iois = iois[(iois >= 0.65 * expected_8th) & (iois <= 1.45 * expected_8th)]
+    pulse0 = float(np.median(valid_iois)) if len(valid_iois) >= 8 else expected_8th
+    bpm0 = float(max(40, min(220, round(60.0 / (pulse0 * 2.0)))))
+
+    t_cur = onsets[0]
+    pulse = pulse0
+    tick_times = [t_cur]
+    oi = 1
+    t_end = max(n.end for n in sorted_notes) + 1.0
+    while t_cur < t_end:
+        t_pred = t_cur + pulse
+        while oi < len(onsets) - 1 and onsets[oi] < t_pred - 0.5 * pulse:
+            oi += 1
+        best_err: Optional[float] = None
+        for j in (oi - 1, oi, oi + 1):
+            if 0 <= j < len(onsets):
+                err = onsets[j] - t_pred
+                if abs(err) <= 0.30 * pulse and (best_err is None or abs(err) < abs(best_err)):
+                    best_err = err
+        if best_err is not None:
+            t_cur = t_pred + 0.25 * best_err
+            pulse = float(np.clip(pulse + 0.04 * best_err, 0.85 * pulse0, 1.15 * pulse0))
+        else:
+            t_cur = t_pred
+        tick_times.append(t_cur)
+
+    tick_arr = np.asarray(tick_times, dtype=float)
+    target_beat_sec = 60.0 / bpm0
+    tick_targets = np.arange(len(tick_arr), dtype=float) * 0.5 * target_beat_sec
+
+    def _warp(t: float) -> float:
+        return max(0.0, float(np.interp(t, tick_arr, tick_targets)))
+
+    return _warp, bpm0
+
+
 def _write_prepared_midi(
     out_midi: Path,
     instrument_name: str,
     bpm: float,
     rh_notes: list[pretty_midi.Note],
     lh_notes: Optional[list[pretty_midi.Note]] = None,
+    time_sig: str = "auto",
 ) -> None:
     pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
+    ts_tuple = _parse_time_sig(time_sig)
+    if ts_tuple is not None:
+        pm.time_signature_changes.append(pretty_midi.TimeSignature(ts_tuple[0], ts_tuple[1], 0.0))
     if instrument_name == "piano":
         rh_inst = pretty_midi.Instrument(program=48, name="Right Hand")
         lh_inst = pretty_midi.Instrument(program=48, name="Left Hand")
@@ -693,13 +772,16 @@ def midi_to_musicxml(
     composer: str = "",
     bpm: Optional[float] = None,
     audio_path: Optional[Path] = None,
-    time_sig: str = "4/4",
+    time_sig: str = "auto",
     split_pitch: str = "C4",
     hand_split: str = "ai",
     device: str = "auto",
     add_chords: bool = False,
+    rhythm_mode: str = "pll",
+    trim_silence: bool = True,
+    log: Callable[[str], None] = print,
 ) -> tuple[Path, str]:
-    """Convert MIDI to clean MusicXML via MuseScore (primary) or music21 (fallback)."""
+    """Convert MIDI to clean MusicXML via MuseScore (primary), M2ST (rubato), or music21 (fallback)."""
     pm = pretty_midi.PrettyMIDI(str(midi_path))
     all_notes: list[pretty_midi.Note] = []
     for inst in pm.instruments:
@@ -708,15 +790,53 @@ def midi_to_musicxml(
     if not all_notes:
         raise ValueError("Model nie wykrył żadnych nut w tym nagraniu.")
 
+    # Classical / Rubato mode (MIDI2ScoreTransformer) for piano
+    if instrument_name == "piano" and rhythm_mode == "rubato":
+        from app.core.m2st_engraver import engrave_piano_m2st
+
+        _, playback_bpm, m2st_info = engrave_piano_m2st(
+            midi_path=midi_path,
+            musicxml_out=musicxml_path,
+            device=device,
+            time_sig=time_sig,
+            trim_silence=trim_silence,
+            user_bpm=bpm,
+            log=log,
+        )
+        _postprocess_musicxml(
+            musicxml_path,
+            title=title,
+            composer=composer,
+            is_piano=True,
+            bpm=playback_bpm,
+            add_chords=add_chords,
+        )
+        return musicxml_path, m2st_info
+
     detected_bpm = float(bpm) if bpm else estimate_bpm(audio_path, pm, notes=all_notes)
     min_start = min(n.start for n in all_notes)
-    shift = min_start if audio_path is not None else 0.0
+    shift = min_start if (trim_silence and min_start > 0.05) else 0.0
 
-    def _apply_shift(note_list: list[pretty_midi.Note]) -> None:
-        if shift > 0.0:
+    use_pll = rhythm_mode == "pll" and instrument_name != "drums"
+    if use_pll:
+        pll_warp, pll_bpm = _build_pll_warp(all_notes, detected_bpm)
+        if not bpm:
+            detected_bpm = pll_bpm
+        # If user disabled trim_silence, preserve the original leading silence offset
+        lead_offset = 0.0 if trim_silence else min_start
+
+        def _transform_notes(note_list: list[pretty_midi.Note]) -> None:
             for n in note_list:
-                n.start = max(0.0, n.start - shift)
-                n.end = max(n.start + 0.04, n.end - shift)
+                ns = pll_warp(n.start) + lead_offset
+                ne = max(ns + 0.04, pll_warp(n.end) + lead_offset)
+                n.start = ns
+                n.end = ne
+    else:
+        def _transform_notes(note_list: list[pretty_midi.Note]) -> None:
+            if shift > 0.0:
+                for n in note_list:
+                    n.start = max(0.0, n.start - shift)
+                    n.end = max(n.start + 0.04, n.end - shift)
 
     split_info = ""
     rh_notes: list[pretty_midi.Note] = []
@@ -727,12 +847,12 @@ def midi_to_musicxml(
         if hand_split == "ai":
             try:
                 rh_notes, lh_notes, stats = split_hands_ai(midi_path, device=device)
-                _apply_shift(rh_notes)
-                _apply_shift(lh_notes)
+                _transform_notes(rh_notes)
+                _transform_notes(lh_notes)
                 conf_pct = round(stats.get("mean_confidence", 0.0) * 100, 1)
                 split_info = f"Model AI (pewność {conf_pct}%)"
             except Exception as exc:
-                _apply_shift(all_notes)
+                _transform_notes(all_notes)
                 try:
                     rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
                     split_info = f"Algorytm Viterbi (fallback po błędzie AI: {exc})"
@@ -740,7 +860,7 @@ def midi_to_musicxml(
                     rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
                     split_info = f"Stały próg {split_pitch.upper()} (fallback po błędzie AI)"
         elif hand_split == "viterbi":
-            _apply_shift(all_notes)
+            _transform_notes(all_notes)
             try:
                 rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
                 split_info = "Algorytm Viterbi"
@@ -748,14 +868,17 @@ def midi_to_musicxml(
                 rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
                 split_info = f"Stały próg {split_pitch.upper()} (fallback po błędzie Viterbi)"
         else:
-            _apply_shift(all_notes)
+            _transform_notes(all_notes)
             rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
             split_info = f"Stały próg ({split_pitch.upper()})"
     else:
-        _apply_shift(all_notes)
+        _transform_notes(all_notes)
         if instrument_name == "vocals":
             all_notes = clean_monophonic(all_notes)
         rh_notes = all_notes
+
+    if use_pll:
+        split_info = f"{split_info} + PLL Zero-Drift" if split_info else "PLL Zero-Drift"
 
     mscore = find_musescore()
     if mscore:
@@ -768,6 +891,7 @@ def midi_to_musicxml(
                 bpm=detected_bpm,
                 rh_notes=rh_notes,
                 lh_notes=lh_notes if instrument_name == "piano" else None,
+                time_sig=time_sig,
             )
             try:
                 res = _run_mscore(mscore, ["-o", str(musicxml_path), str(prepared_mid)], tmp_dir, timeout=90)
@@ -794,6 +918,7 @@ def midi_to_musicxml(
             bpm=detected_bpm,
             rh_notes=rh_notes,
             lh_notes=lh_notes if instrument_name == "piano" else None,
+            time_sig=time_sig,
         )
         score = music21.converter.parse(str(prepared_mid))
         md = music21.metadata.Metadata()

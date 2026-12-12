@@ -9,3 +9,5 @@ bin/
 *.mid
 *.pdf
 *.musicxml
+.przyklad/
+przyklad/

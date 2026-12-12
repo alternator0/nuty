@@ -35,8 +35,24 @@ HAND_SPLIT_OPTIONS = [
     ("Stały próg (np. C4 / C3)", "threshold"),
 ]
 
+RHYTHM_MODE_OPTIONS = [
+    ("Równy puls (PLL Zero-Drift)", "pll"),
+    ("Klasyka / Rubato (MIDI2ScoreTransformer)", "rubato"),
+    ("Standardowy (stałe BPM)", "standard"),
+]
+
+TIME_SIG_OPTIONS = [
+    ("Automatyczne", "auto"),
+    ("4/4", "4/4"),
+    ("3/4", "3/4"),
+    ("6/8", "6/8"),
+    ("2/4", "2/4"),
+]
+
 MODEL_CREDITS = [
     ("Pianino (Audio → MIDI)", "Transkun v2 (Transformer + Semi-CRF)", "https://github.com/Yujia-Yan/Transkun"),
+    ("Zapis klasyczny / Rubato", "MIDI2ScoreTransformer (RoFormer, ISMIR 2024)", "https://github.com/TimFelixBeyer/MIDI2ScoreTransformer"),
+    ("Wyrównanie rytmu (Zero-Drift)", "Tracker PLL (Phase-Locked Loop)", "https://github.com/alternator0/nuty"),
     ("Podział rąk (L / P)", "Piano Hand Assignment (BiLSTM + Transformer)", "https://github.com/haveyouwantto/piano-hand-assignment"),
     ("Wokal i skrzypce", "TorchFCPE (Fast Context-based Pitch Estimator)", "https://github.com/CNChTu/FCPE"),
     ("Gitara (polifoniczna)", "Spotify Basic Pitch (ONNX)", "https://github.com/spotify/basic-pitch"),
@@ -140,10 +156,10 @@ class NutyApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.meta = load_meta()
-        self.version = self.meta.get("version", "1.0.2")
+        self.version = self.meta.get("version", "1.1.0")
         self.title("Nuty")
-        self.geometry("760x760")
-        self.minsize(680, 680)
+        self.geometry("780x810")
+        self.minsize(700, 720)
         self._apply_window_icon()
 
         self.last_result: Optional[JobResult] = None
@@ -314,17 +330,46 @@ class NutyApp(ctk.CTk):
         self.bpm_var = ctk.StringVar()
         self.bpm_entry = ctk.CTkEntry(bpm_box, textvariable=self.bpm_var, placeholder_text="Automatyczne")
         self.bpm_entry.grid(row=0, column=0, sticky="ew", padx=(0, 6))
-        self.ts_var = ctk.StringVar(value="4/4")
-        self.ts_menu = ctk.CTkOptionMenu(bpm_box, values=["4/4", "3/4", "6/8", "2/4"], variable=self.ts_var, width=72)
+        self.ts_var = ctk.StringVar(value=TIME_SIG_OPTIONS[0][0])
+        self.ts_menu = ctk.CTkOptionMenu(
+            bpm_box,
+            values=[lbl for lbl, _ in TIME_SIG_OPTIONS],
+            variable=self.ts_var,
+            width=122,
+        )
         self.ts_menu.grid(row=0, column=1)
         bpm_tip = "Tempo utworu w uderzeniach na minutę.\nPozostaw puste, aby program wykrył tempo automatycznie z nagrania."
         ToolTip(bpm_lbl, bpm_tip)
         ToolTip(self.bpm_entry, bpm_tip)
-        ToolTip(self.ts_menu, "Metrum taktu (np. 4/4, 3/4, 6/8).")
+        ToolTip(
+            self.ts_menu,
+            "Metrum taktu (np. 4/4, 3/4, 6/8, 2/4 lub Automatyczne).\n"
+            "Wybrane metrum jest wpisywane do MIDI oraz blokuje dekoder MIDI2ScoreTransformer.",
+        )
 
-        # Row 2: Piano Hand Split (dynamically shown/hidden)
+        # Row 2: Rhythm Mode (PLL / Rubato M2ST / Standard)
+        self.rhythm_lbl = ctk.CTkLabel(cfg_frame, text="Tryb rytmu:")
+        self.rhythm_lbl.grid(row=2, column=0, padx=(12, 6), pady=6, sticky="w")
+        self.rhythm_mode_var = ctk.StringVar(value=RHYTHM_MODE_OPTIONS[0][0])
+        self.rhythm_menu = ctk.CTkOptionMenu(
+            cfg_frame,
+            values=[lbl for lbl, _ in RHYTHM_MODE_OPTIONS],
+            variable=self.rhythm_mode_var,
+            command=self._on_rhythm_mode_change,
+        )
+        self.rhythm_menu.grid(row=2, column=1, columnspan=3, padx=(0, 12), pady=6, sticky="ew")
+        rhythm_tip = (
+            "Sposób wyrównywania rytmu i taktów:\n"
+            "• Równy puls (PLL Zero-Drift) — usuwa dryf tempa w żywych nagraniach (pop, rock, filmowa),\n"
+            "• Klasyka / Rubato (MIDI2ScoreTransformer) — dla Chopina i ballad (pobiera wagi 372 MB przy 1. użyciu; sam dzieli ręce),\n"
+            "• Standardowy — stała siatka BPM bez korekty dryfu."
+        )
+        ToolTip(self.rhythm_lbl, rhythm_tip)
+        ToolTip(self.rhythm_menu, rhythm_tip)
+
+        # Row 3: Piano Hand Split (dynamically shown/hidden)
         self.hand_lbl = ctk.CTkLabel(cfg_frame, text="Podział rąk:")
-        self.hand_lbl.grid(row=2, column=0, padx=(12, 6), pady=6, sticky="w")
+        self.hand_lbl.grid(row=3, column=0, padx=(12, 6), pady=6, sticky="w")
         self.hand_split_var = ctk.StringVar(value=HAND_SPLIT_OPTIONS[0][0])
         self.hand_menu = ctk.CTkOptionMenu(
             cfg_frame,
@@ -332,7 +377,7 @@ class NutyApp(ctk.CTk):
             variable=self.hand_split_var,
             command=self._on_hand_split_change,
         )
-        self.hand_menu.grid(row=2, column=1, padx=(0, 12), pady=6, sticky="ew")
+        self.hand_menu.grid(row=3, column=1, padx=(0, 12), pady=6, sticky="ew")
         hand_tip = (
             "Sposób rozdzielenia nut pianina między prawą i lewą rękę:\n"
             "• Model AI — sieć neuronowa uczona na 30 tys. partytur,\n"
@@ -343,10 +388,10 @@ class NutyApp(ctk.CTk):
         ToolTip(self.hand_menu, hand_tip)
 
         self.pitch_lbl = ctk.CTkLabel(cfg_frame, text="Próg podziału:")
-        self.pitch_lbl.grid(row=2, column=2, padx=(6, 6), pady=6, sticky="w")
+        self.pitch_lbl.grid(row=3, column=2, padx=(6, 6), pady=6, sticky="w")
         self.split_pitch_var = ctk.StringVar(value="C4")
         self.pitch_entry = ctk.CTkEntry(cfg_frame, textvariable=self.split_pitch_var, placeholder_text="np. C4, C3")
-        self.pitch_entry.grid(row=2, column=3, padx=(0, 12), pady=6, sticky="ew")
+        self.pitch_entry.grid(row=3, column=3, padx=(0, 12), pady=6, sticky="ew")
         pitch_tip = (
             "Nuta graniczna między lewą a prawą ręką (np. C4 = środkowe C, C3 = oktawę niżej).\n"
             "Dźwięki poniżej trafiają do lewej ręki, a od tej nuty w górę — do prawej."
@@ -354,14 +399,14 @@ class NutyApp(ctk.CTk):
         ToolTip(self.pitch_lbl, pitch_tip)
         ToolTip(self.pitch_entry, pitch_tip)
 
-        # Row 3: Output Folder
-        ctk.CTkLabel(cfg_frame, text="Folder zapisu:").grid(row=3, column=0, padx=(12, 6), pady=(6, 10), sticky="w")
+        # Row 4: Output Folder
+        ctk.CTkLabel(cfg_frame, text="Folder zapisu:").grid(row=4, column=0, padx=(12, 6), pady=(6, 10), sticky="w")
         self.out_dir_var = ctk.StringVar(value=str(_default_output_dir()))
         ctk.CTkEntry(cfg_frame, textvariable=self.out_dir_var).grid(
-            row=3, column=1, columnspan=2, padx=(0, 6), pady=(6, 10), sticky="ew"
+            row=4, column=1, columnspan=2, padx=(0, 6), pady=(6, 10), sticky="ew"
         )
         ctk.CTkButton(cfg_frame, text="Zmień...", width=100, command=self._pick_output_dir).grid(
-            row=3, column=3, padx=(0, 12), pady=(6, 10), sticky="e"
+            row=4, column=3, padx=(0, 12), pady=(6, 10), sticky="e"
         )
 
         # --- Checkboxes Frame ---
@@ -374,6 +419,7 @@ class NutyApp(ctk.CTk):
         self.chords_var = ctk.BooleanVar(value=False)
         self.keep_midi_var = ctk.BooleanVar(value=True)
         self.keep_audio_var = ctk.BooleanVar(value=False)
+        self.trim_silence_var = ctk.BooleanVar(value=True)
 
         sep_cb = ctk.CTkCheckBox(
             opt_frame,
@@ -412,7 +458,7 @@ class NutyApp(ctk.CTk):
         )
 
         midi_cb = ctk.CTkCheckBox(opt_frame, text="Zachowaj plik MIDI (.mid)", variable=self.keep_midi_var)
-        midi_cb.grid(row=3, column=0, padx=12, pady=(4, 10), sticky="w")
+        midi_cb.grid(row=3, column=0, padx=12, pady=4, sticky="w")
         ToolTip(midi_cb, "Zapisuje również surowy plik .mid w folderze wynikowym utworu.")
 
         audio_cb = ctk.CTkCheckBox(
@@ -420,10 +466,22 @@ class NutyApp(ctk.CTk):
             text="Zachowaj audio przed i po izolacji (.wav)",
             variable=self.keep_audio_var,
         )
-        audio_cb.grid(row=3, column=1, padx=12, pady=(4, 10), sticky="w")
+        audio_cb.grid(row=3, column=1, padx=12, pady=4, sticky="w")
         ToolTip(
             audio_cb,
             "Zapisuje dwa pliki .wav w folderze utworu: nagranie przed izolacją oraz wyodrębnioną ścieżkę instrumentu.",
+        )
+
+        trim_cb = ctk.CTkCheckBox(
+            opt_frame,
+            text="Obetnij ciszę na początku (czysty start od taktu 1)",
+            variable=self.trim_silence_var,
+        )
+        trim_cb.grid(row=4, column=0, columnspan=2, padx=12, pady=(4, 10), sticky="w")
+        ToolTip(
+            trim_cb,
+            "Usuwa początkową ciszę w nagraniu/MIDI, dzięki czemu pierwsza nuta zaczyna się równo w takcie 1\n"
+            "bez zbędnych pauz i przesunięcia rytmicznego.",
         )
 
         # --- Progress & Log Frame ---
@@ -485,21 +543,37 @@ class NutyApp(ctk.CTk):
     def _on_instrument_change(self, choice: str) -> None:
         is_piano = choice == "Pianino"
         is_drums = choice == "Perkusja"
-        if is_piano:
+        if is_drums:
+            self.rhythm_lbl.grid_remove()
+            self.rhythm_menu.grid_remove()
+        else:
+            self.rhythm_lbl.grid()
+            self.rhythm_menu.grid()
+            allowed_rhythm = [lbl for lbl, code in RHYTHM_MODE_OPTIONS if is_piano or code != "rubato"]
+            self.rhythm_menu.configure(values=allowed_rhythm)
+            if self.rhythm_mode_var.get() not in allowed_rhythm:
+                self.rhythm_mode_var.set(allowed_rhythm[0])
+        self._on_rhythm_mode_change(self.rhythm_mode_var.get())
+        self.chords_cb.configure(state="disabled" if is_drums else "normal")
+        if is_drums:
+            self.chords_var.set(False)
+
+    def _on_rhythm_mode_change(self, choice: str) -> None:
+        is_piano = self.instrument_var.get() == "Pianino"
+        is_rubato = dict(RHYTHM_MODE_OPTIONS).get(choice) == "rubato"
+        if is_piano and not is_rubato:
             self.hand_lbl.grid()
             self.hand_menu.grid()
         else:
             self.hand_lbl.grid_remove()
             self.hand_menu.grid_remove()
         self._on_hand_split_change(self.hand_split_var.get())
-        self.chords_cb.configure(state="disabled" if is_drums else "normal")
-        if is_drums:
-            self.chords_var.set(False)
 
     def _on_hand_split_change(self, choice: str) -> None:
         is_piano = self.instrument_var.get() == "Pianino"
+        is_rubato = dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get()) == "rubato"
         is_thresh = "próg" in choice.lower()
-        if is_piano and is_thresh:
+        if is_piano and not is_rubato and is_thresh:
             self.pitch_lbl.grid()
             self.pitch_entry.grid()
         else:
@@ -561,6 +635,8 @@ class NutyApp(ctk.CTk):
 
         inst_code = dict(INSTRUMENT_OPTIONS)[self.instrument_var.get()]
         split_code = dict(HAND_SPLIT_OPTIONS)[self.hand_split_var.get()]
+        rhythm_code = dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get(), "pll")
+        ts_code = dict(TIME_SIG_OPTIONS).get(self.ts_var.get(), "auto")
 
         cfg = JobConfig(
             source=src,
@@ -572,7 +648,9 @@ class NutyApp(ctk.CTk):
             composer=self.composer_var.get().strip(),
             hand_split=split_code,
             split_pitch=self.split_pitch_var.get().strip() or "C4",
-            time_sig=self.ts_var.get(),
+            time_sig=ts_code,
+            rhythm_mode=rhythm_code,
+            trim_silence=self.trim_silence_var.get(),
             bpm=bpm_val,
             add_chords=self.chords_var.get(),
             keep_midi=self.keep_midi_var.get(),

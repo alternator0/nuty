@@ -22,6 +22,10 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 - **Obsługiwane źródła:** pliki audio (`MP3`, `WAV`, `FLAC`, `OGG`, `M4A`), pliki `MIDI` (`.mid`/`.midi`) oraz bezpośrednie linki **YouTube**.
 - **5 instrumentów z dedykowanymi modelami AI:**
   - **Pianino**, **Wokal**, **Skrzypce**, **Gitara**, **Perkusja**.
+- **3 tryby wyrównywania rytmu i metrum (`Automatyczne`, `4/4`, `3/4`, `6/8`, `2/4`):**
+  1. **Równy puls (PLL Zero-Drift)** — usuwa dryf tempa w żywych nagraniach (pop, rock, filmowa),
+  2. **Klasyka / Rubato (`MIDI2ScoreTransformer`)** — model Transformer (ISMIR 2024) do utworów klasycznych ze swobodnym tempem i rubato,
+  3. **Standardowy** — stała siatka BPM + automatyczne obcinanie ciszy początkowej.
 - **3 metody podziału nut pianina na prawą i lewą rękę:**
   1. **Model AI (BiLSTM + Transformer)** — wytrenowany na >30 tys. partytur fortepianowych,
   2. **Algorytm Viterbi** — optymalizacja ergonomii dłoni,
@@ -37,6 +41,7 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 | Zastosowanie | Model / Narzędzie | Źródło |
 | --- | --- | --- |
 | Transkrypcja pianina (Audio → MIDI) | **Transkun v2** (Transformer + Semi-CRF) | [github.com/Yujia-Yan/Transkun](https://github.com/Yujia-Yan/Transkun) |
+| Zapis klasyczny / Rubato (MIDI → XML) | **MIDI2ScoreTransformer** (RoFormer, ISMIR 2024) | [github.com/TimFelixBeyer/MIDI2ScoreTransformer](https://github.com/TimFelixBeyer/MIDI2ScoreTransformer) |
 | Podział na prawą i lewą rękę | **Piano Hand Assignment** (BiLSTM + Transformer) | [github.com/haveyouwantto/piano-hand-assignment](https://github.com/haveyouwantto/piano-hand-assignment) |
 | Transkrypcja wokalu i skrzypiec | **TorchFCPE** (Fast Context-based Pitch Estimator) | [github.com/CNChTu/FCPE](https://github.com/CNChTu/FCPE) |
 | Transkrypcja gitary | **Spotify Basic Pitch** (ONNX) | [github.com/spotify/basic-pitch](https://github.com/spotify/basic-pitch) |

@@ -65,7 +65,9 @@ class JobConfig:
     composer: str = ""
     hand_split: str = "ai"
     split_pitch: str = "C4"
-    time_sig: str = "4/4"
+    time_sig: str = "auto"
+    rhythm_mode: str = "pll"
+    trim_silence: bool = True
     bpm: Optional[float] = None
     add_chords: bool = False
     keep_midi: bool = True
@@ -365,6 +367,9 @@ def run_pipeline(
             hand_split=cfg.hand_split,
             device=device,
             add_chords=cfg.add_chords,
+            rhythm_mode=cfg.rhythm_mode,
+            trim_silence=cfg.trim_silence,
+            log=log,
         )
         if split_info:
             log(f"Zapis nutowy: {split_info}")
