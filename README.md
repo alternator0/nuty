@@ -20,8 +20,8 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 ## Główne funkcje
 
 - **Obsługiwane źródła:** pliki audio (`MP3`, `WAV`, `FLAC`, `OGG`, `M4A`), pliki `MIDI` (`.mid`/`.midi`) oraz bezpośrednie linki **YouTube**.
-- **5 instrumentów z dedykowanymi modelami AI:**
-  - **Pianino**, **Wokal**, **Skrzypce**, **Gitara**, **Perkusja**.
+- **7 instrumentów + tryb „Wszystkie instrumenty (pełna partytura)”:**
+  - **Pianino**, **Wokal**, **Gitara**, **Bas**, **Skrzypce**, **Dęte / Saksofon**, **Perkusja** — oraz tryb **Wszystkie instrumenty** (jednorazowa 6-stemowa separacja `BS-RoFormer-SW`, automatyczne pomijanie pustych ścieżek, osobne nuty dla każdego instrumentu + jedna zsynchronizowana partytura PDF/MusicXML/MIDI!).
 - **3 tryby wyrównywania rytmu i metrum (`Automatyczne`, `4/4`, `3/4`, `6/8`, `2/4`):**
   1. **Równy puls (PLL Zero-Drift)** — usuwa dryf tempa w żywych nagraniach (pop, rock, filmowa),
   2. **Klasyka / Rubato (`MIDI2ScoreTransformer`)** — model Transformer (ISMIR 2024) do utworów klasycznych ze swobodnym tempem i rubato,
@@ -46,6 +46,7 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 | Transkrypcja wokalu | **SOME** (Singing-Oriented MIDI Extractor) + **TorchFCPE** | [github.com/openvpi/SOME](https://github.com/openvpi/SOME) |
 | Transkrypcja skrzypiec | **TorchFCPE** + detekcja smyczkowania | [github.com/CNChTu/FCPE](https://github.com/CNChTu/FCPE) |
 | Transkrypcja gitary | **GAPS CRNN** (`hf_midi_transcription`) + Basic Pitch | [github.com/xavriley/hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription) |
+| Transkrypcja basu i dętych | **FiloBass CRNN** & **FiloSax CRNN** (`hf_midi_transcription`) | [github.com/xavriley/hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription) |
 | Transkrypcja perkusji | **ADTOF Frame_RNN** (`ADTOF-pytorch`, 2023) | [github.com/xavriley/ADTOF-pytorch](https://github.com/xavriley/ADTOF-pytorch) |
 | Separacja instrumentów (6-stem / wokal) | **BS-RoFormer-SW** & **BS-RoFormer Vocals** (`audio-separator`) | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
 | Renowacja nagrań (De-Noise / De-Reverb) | **Mel-Band RoFormer De-Noise** & **BS-RoFormer De-Reverb** | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |

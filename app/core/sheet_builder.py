@@ -520,12 +520,14 @@ def _postprocess_musicxml(
 
     if part_list is not None:
         score_parts = part_list.findall("score-part")
+        is_multi = (len(score_parts) > 1) and not is_piano
         for sp in score_parts:
-            for tag in ("part-name", "part-abbreviation"):
-                el = sp.find(tag)
-                if el is not None:
-                    el.text = ""
-                    el.set("print-object", "no")
+            if not is_multi:
+                for tag in ("part-name", "part-abbreviation"):
+                    el = sp.find(tag)
+                    if el is not None:
+                        el.text = ""
+                        el.set("print-object", "no")
             if is_piano:
                 for mp in sp.findall(".//midi-program"):
                     mp.text = "1"
@@ -798,7 +800,7 @@ def _write_prepared_midi(
         if lh_inst.notes:
             pm.instruments.append(lh_inst)
     else:
-        program_map = {"vocals": 52, "guitar": 24, "violin": 40, "drums": 0}
+        program_map = {"vocals": 52, "guitar": 24, "violin": 40, "bass": 33, "winds": 65, "drums": 0}
         is_drum = instrument_name == "drums"
         inst = pretty_midi.Instrument(
             program=program_map.get(instrument_name, 0),
@@ -986,6 +988,137 @@ def midi_to_musicxml(
             add_chords=(add_chords and instrument_name != "drums"),
         )
     return musicxml_path, f"{split_info} + music21 (brak MuseScore)"
+
+
+def build_full_score_musicxml(
+    tracks: list[tuple[str, Path]],
+    musicxml_path: Path,
+    combined_midi_path: Optional[Path] = None,
+    title: str = "",
+    composer: str = "",
+    bpm: Optional[float] = None,
+    audio_path: Optional[Path] = None,
+    time_sig: str = "auto",
+    rhythm_mode: str = "pll",
+    trim_silence: bool = True,
+    add_chords: bool = False,
+) -> tuple[Path, str]:
+    """Combine multiple transcribed instrument MIDIs into one synchronized multi-instrument score."""
+    loaded_tracks: list[tuple[str, list[pretty_midi.Note]]] = []
+    all_notes_global: list[pretty_midi.Note] = []
+    first_pm: Optional[pretty_midi.PrettyMIDI] = None
+
+    for inst_name, mid_p in tracks:
+        if not mid_p.exists():
+            continue
+        pm_t = pretty_midi.PrettyMIDI(str(mid_p))
+        if first_pm is None:
+            first_pm = pm_t
+        t_notes = [n for ins in pm_t.instruments for n in ins.notes]
+        if not t_notes:
+            continue
+        loaded_tracks.append((inst_name, t_notes))
+        all_notes_global.extend(t_notes)
+
+    if not loaded_tracks or first_pm is None:
+        raise ValueError("Nie wykryto żadnych nut na żadnym z instrumentów.")
+
+    detected_bpm = float(bpm) if bpm else estimate_bpm(audio_path, first_pm, notes=all_notes_global)
+    min_start = min(n.start for n in all_notes_global)
+    shift = min_start if (trim_silence and min_start > 0.05) else 0.0
+    use_pll = rhythm_mode == "pll"
+
+    if use_pll:
+        pll_warp, pll_bpm = _build_pll_warp(all_notes_global, detected_bpm)
+        if not bpm:
+            detected_bpm = pll_bpm
+        lead_offset = 0.0 if trim_silence else min_start
+
+        def _transform(note_list: list[pretty_midi.Note]) -> list[pretty_midi.Note]:
+            out = []
+            for n in note_list:
+                ns = pll_warp(n.start) + lead_offset
+                ne = max(ns + 0.04, pll_warp(n.end) + lead_offset)
+                out.append(pretty_midi.Note(n.velocity, n.pitch, ns, ne))
+            return out
+    else:
+        def _transform(note_list: list[pretty_midi.Note]) -> list[pretty_midi.Note]:
+            out = []
+            for n in note_list:
+                ns = max(0.0, n.start - shift)
+                ne = max(ns + 0.04, n.end - shift)
+                out.append(pretty_midi.Note(n.velocity, n.pitch, ns, ne))
+            return out
+
+    program_map = {
+        "piano": (0, "Piano", False),
+        "vocals": (52, "Vocals", False),
+        "guitar": (24, "Guitar", False),
+        "bass": (33, "Bass", False),
+        "winds": (65, "Saxophone", False),
+        "violin": (40, "Violin", False),
+        "drums": (0, "Drums", True),
+    }
+
+    pm_combined = pretty_midi.PrettyMIDI(initial_tempo=detected_bpm)
+    ts_tuple = _parse_time_sig(time_sig)
+    if ts_tuple is not None:
+        pm_combined.time_signature_changes.append(pretty_midi.TimeSignature(ts_tuple[0], ts_tuple[1], 0.0))
+
+    pm_raw_combined = pretty_midi.PrettyMIDI(initial_tempo=detected_bpm)
+    for inst_name, raw_t_notes in loaded_tracks:
+        prog, label, is_drum = program_map.get(inst_name, (0, inst_name.capitalize(), False))
+        raw_ins = pretty_midi.Instrument(program=prog, is_drum=is_drum, name=label)
+        raw_ins.notes = sorted(raw_t_notes, key=lambda n: (n.start, n.pitch))
+        pm_raw_combined.instruments.append(raw_ins)
+
+        warped_notes = _transform(raw_t_notes)
+        if inst_name == "vocals":
+            warped_notes = clean_monophonic(warped_notes)
+        clean_ins = pretty_midi.Instrument(program=prog, is_drum=is_drum, name=label)
+        if is_drum:
+            clean_ins.notes = _clean_drum_notes_for_engraving(warped_notes, detected_bpm) if use_pll else sorted(warped_notes, key=lambda n: (n.start, n.pitch))
+        else:
+            clean_ins.notes = _clean_midi_notes_for_engraving(warped_notes, detected_bpm)
+        if clean_ins.notes:
+            pm_combined.instruments.append(clean_ins)
+
+    if combined_midi_path is not None:
+        pm_raw_combined.write(str(combined_midi_path))
+
+    inst_names_str = ", ".join(name for name, _ in loaded_tracks)
+    mscore = find_musescore()
+    if mscore:
+        with tempfile.TemporaryDirectory(prefix="nuty_full_") as tmp:
+            tmp_dir = Path(tmp)
+            prep_mid = tmp_dir / "full_score.mid"
+            pm_combined.write(str(prep_mid))
+            res = _run_mscore(mscore, ["-o", str(musicxml_path), str(prep_mid)], tmp_dir, timeout=120)
+            if res.returncode == 0 and musicxml_path.exists() and musicxml_path.stat().st_size > 0:
+                _postprocess_musicxml(
+                    musicxml_path,
+                    title=title,
+                    composer=composer,
+                    is_piano=False,
+                    bpm=detected_bpm,
+                    add_chords=add_chords,
+                )
+                return musicxml_path, f"Pełna partytura ({inst_names_str}) + MuseScore"
+
+    with tempfile.TemporaryDirectory(prefix="nuty_full_m21_") as tmp:
+        prep_mid = Path(tmp) / "full_score.mid"
+        pm_combined.write(str(prep_mid))
+        score = music21.converter.parse(str(prep_mid))
+        score.write("musicxml", fp=str(musicxml_path))
+        _postprocess_musicxml(
+            musicxml_path,
+            title=title,
+            composer=composer,
+            is_piano=False,
+            bpm=detected_bpm,
+            add_chords=add_chords,
+        )
+    return musicxml_path, f"Pełna partytura ({inst_names_str}) + music21"
 
 
 def render_pdf(musicxml_path: Path, pdf_path: Path, renderer: str = "auto") -> tuple[bool, str]:

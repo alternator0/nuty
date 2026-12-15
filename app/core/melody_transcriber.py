@@ -23,6 +23,8 @@ SOME_ZIP_URL = (
 )
 GUITAR_GAPS_REPO = "xavriley/midi-transcription-models"
 GUITAR_GAPS_FILE = "guitar-gaps.pth"
+BASS_FILO_FILE = "filobass_20000_iterations.pth"
+WINDS_FILO_FILE = "filosax_25k.pth"
 
 PRESETS = {
     "vocals": {
@@ -46,6 +48,28 @@ PRESETS = {
         "energy_ratio": 1.25,
         "program": 40,
         "name": "Violin",
+    },
+    "bass": {
+        "f0_min": 35.0,
+        "f0_max": 420.0,
+        "threshold": 0.015,
+        "min_note_sec": 0.08,
+        "onset_delta": 0.28,
+        "onset_wait": 12,
+        "energy_ratio": 1.35,
+        "program": 33,
+        "name": "Bass",
+    },
+    "winds": {
+        "f0_min": 130.0,
+        "f0_max": 2200.0,
+        "threshold": 0.012,
+        "min_note_sec": 0.07,
+        "onset_delta": 0.28,
+        "onset_wait": 12,
+        "energy_ratio": 1.35,
+        "program": 65,
+        "name": "Saxophone",
     },
 }
 
@@ -153,31 +177,35 @@ def transcribe_vocals_some(
         sys.modules.update(saved_modules)
 
 
-def transcribe_guitar_gaps(
+def _transcribe_hf_midi_model(
     audio_path: Path,
     output_midi: Path,
+    hf_instrument: str,
+    ckpt_filename: str,
+    cache_subdir: str,
+    label_pl: str,
     device: str = "auto",
     log: Callable[[str], None] = print,
 ) -> Path:
-    """Transcribe guitar audio using dedicated GAPS CRNN (hf_midi_transcription)."""
+    """Generic runner for xavriley/midi-transcription-models (guitar, bass, saxophone)."""
     from hf_midi_transcription import MidiTranscriptionModel
     from huggingface_hub import hf_hub_download
 
-    cache_dir = _models_cache_root() / "guitar_gaps"
+    cache_dir = _models_cache_root() / cache_subdir
     cache_dir.mkdir(parents=True, exist_ok=True)
-    ckpt_local = cache_dir / GUITAR_GAPS_FILE
+    ckpt_local = cache_dir / ckpt_filename
     if not (ckpt_local.exists() and ckpt_local.stat().st_size > 20_000_000):
-        log("Pobieranie wag modelu gitarowego GAPS (99 MB, jednorazowo)...")
+        log(f"Pobieranie wag modelu {label_pl} (~99 MB, jednorazowo)...")
         downloaded = hf_hub_download(
             repo_id=GUITAR_GAPS_REPO,
-            filename=GUITAR_GAPS_FILE,
+            filename=ckpt_filename,
             local_dir=str(cache_dir),
         )
         ckpt_local = Path(downloaded)
-        log("Pobrano wagi modelu gitarowego GAPS.")
+        log(f"Pobrano wagi modelu {label_pl}.")
 
     dev = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
-    log(f"Transkrypcja gitary (GAPS CRNN) na {dev.upper()}...")
+    log(f"Transkrypcja ({label_pl}) na {dev.upper()}...")
 
     # PyTorch 2.6 defaults weights_only=True; .pth checkpoint needs weights_only=False
     _orig_load = torch.load
@@ -189,7 +217,7 @@ def transcribe_guitar_gaps(
     torch.load = _patched_load
     try:
         model = MidiTranscriptionModel(
-            instrument="guitar",
+            instrument=hf_instrument,
             checkpoint_path=str(ckpt_local),
             device=dev,
         )
@@ -197,6 +225,42 @@ def transcribe_guitar_gaps(
     finally:
         torch.load = _orig_load
     return output_midi
+
+
+def transcribe_guitar_gaps(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> Path:
+    """Transcribe guitar audio using dedicated GAPS CRNN (hf_midi_transcription)."""
+    return _transcribe_hf_midi_model(
+        audio_path, output_midi, "guitar", GUITAR_GAPS_FILE, "guitar_gaps", "gitary (GAPS CRNN)", device, log
+    )
+
+
+def transcribe_bass_filobass(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> Path:
+    """Transcribe electric/acoustic/synth bass using dedicated FiloBass CRNN."""
+    return _transcribe_hf_midi_model(
+        audio_path, output_midi, "bass", BASS_FILO_FILE, "bass_filo", "basu (FiloBass CRNN)", device, log
+    )
+
+
+def transcribe_winds_filosax(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> Path:
+    """Transcribe saxophone / wind instruments using dedicated FiloSax CRNN."""
+    return _transcribe_hf_midi_model(
+        audio_path, output_midi, "saxophone", WINDS_FILO_FILE, "winds_filosax", "instrumentów dętych (FiloSax CRNN)", device, log
+    )
 
 
 def _extract_f0_chunked(

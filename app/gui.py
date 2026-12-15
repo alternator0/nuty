@@ -23,9 +23,12 @@ from app.updater import apply_update, check_for_update, load_meta, restart_app
 
 INSTRUMENT_OPTIONS = [
     ("Pianino", "piano"),
+    ("Wszystkie instrumenty (pełna partytura)", "all"),
     ("Wokal", "vocals"),
     ("Gitara", "guitar"),
+    ("Bas", "bass"),
     ("Skrzypce", "violin"),
+    ("Dęte / Saksofon", "winds"),
     ("Perkusja", "drums"),
 ]
 
@@ -57,6 +60,8 @@ MODEL_CREDITS = [
     ("Wokal (Audio → MIDI)", "SOME (Singing-Oriented MIDI Extractor) + TorchFCPE", "https://github.com/openvpi/SOME"),
     ("Skrzypce (Audio → MIDI)", "TorchFCPE + detekcja smyczkowania", "https://github.com/CNChTu/FCPE"),
     ("Gitara (Audio → MIDI)", "GAPS CRNN (hf_midi_transcription) + Basic Pitch", "https://github.com/xavriley/hf_midi_transcription"),
+    ("Bas (Audio → MIDI)", "FiloBass CRNN (hf_midi_transcription)", "https://github.com/xavriley/hf_midi_transcription"),
+    ("Dęte / Saksofon (Audio → MIDI)", "FiloSax CRNN (hf_midi_transcription)", "https://github.com/xavriley/hf_midi_transcription"),
     ("Perkusja (Audio → MIDI)", "ADTOF Frame_RNN (PyTorch, 2023)", "https://github.com/xavriley/ADTOF-pytorch"),
     ("Separacja instrumentów", "BS-RoFormer-SW (6-stem) & BS-RoFormer Vocals", "https://github.com/nomadkaraoke/python-audio-separator"),
     ("Renowacja nagrań", "Mel-Band RoFormer De-Noise + BS-RoFormer De-Reverb", "https://github.com/nomadkaraoke/python-audio-separator"),
@@ -423,16 +428,17 @@ class NutyApp(ctk.CTk):
         self.keep_audio_var = ctk.BooleanVar(value=False)
         self.trim_silence_var = ctk.BooleanVar(value=True)
 
-        sep_cb = ctk.CTkCheckBox(
+        self.sep_cb = ctk.CTkCheckBox(
             opt_frame,
             text="Separacja instrumentu z pełnego miksu (BS-RoFormer)",
             variable=self.separate_var,
         )
-        sep_cb.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="w")
+        self.sep_cb.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="w")
         ToolTip(
-            sep_cb,
+            self.sep_cb,
             "Zaznacz, jeśli w nagraniu gra wiele instrumentów (np. wokal, perkusja, gitara i pianino).\n"
-            "Model BS-RoFormer wytnie wybrany instrument przed odczytaniem nut.",
+            "Model BS-RoFormer wytnie wybrany instrument przed odczytaniem nut.\n"
+            "(W trybie 'Wszystkie instrumenty' separacja 6-stemowa włącza się automatycznie).",
         )
 
         rest_cb = ctk.CTkCheckBox(
@@ -543,11 +549,13 @@ class NutyApp(ctk.CTk):
         self._on_hand_split_change(self.hand_split_var.get())
 
     def _on_instrument_change(self, choice: str) -> None:
-        is_piano = choice == "Pianino"
-        is_drums = choice == "Perkusja"
+        inst_code = dict(INSTRUMENT_OPTIONS).get(choice, "piano")
+        is_piano = inst_code in ("piano", "all")
+        is_drums = inst_code == "drums"
+        is_all = inst_code == "all"
         self.rhythm_lbl.grid()
         self.rhythm_menu.grid()
-        allowed_rhythm = [lbl for lbl, code in RHYTHM_MODE_OPTIONS if is_piano or code != "rubato"]
+        allowed_rhythm = [lbl for lbl, code in RHYTHM_MODE_OPTIONS if inst_code == "piano" or code != "rubato"]
         self.rhythm_menu.configure(values=allowed_rhythm)
         if self.rhythm_mode_var.get() not in allowed_rhythm:
             self.rhythm_mode_var.set(allowed_rhythm[0])
@@ -555,9 +563,15 @@ class NutyApp(ctk.CTk):
         self.chords_cb.configure(state="disabled" if is_drums else "normal")
         if is_drums:
             self.chords_var.set(False)
+        if is_all:
+            self.separate_var.set(True)
+            self.sep_cb.configure(state="disabled")
+        else:
+            self.sep_cb.configure(state="normal")
 
     def _on_rhythm_mode_change(self, choice: str) -> None:
-        is_piano = self.instrument_var.get() == "Pianino"
+        inst_code = dict(INSTRUMENT_OPTIONS).get(self.instrument_var.get(), "piano")
+        is_piano = inst_code in ("piano", "all")
         is_rubato = dict(RHYTHM_MODE_OPTIONS).get(choice) == "rubato"
         if is_piano and not is_rubato:
             self.hand_lbl.grid()
@@ -568,7 +582,8 @@ class NutyApp(ctk.CTk):
         self._on_hand_split_change(self.hand_split_var.get())
 
     def _on_hand_split_change(self, choice: str) -> None:
-        is_piano = self.instrument_var.get() == "Pianino"
+        inst_code = dict(INSTRUMENT_OPTIONS).get(self.instrument_var.get(), "piano")
+        is_piano = inst_code in ("piano", "all")
         is_rubato = dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get()) == "rubato"
         is_thresh = "próg" in choice.lower()
         if is_piano and not is_rubato and is_thresh:
