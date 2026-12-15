@@ -24,7 +24,11 @@ import soundfile as sf
 import torch
 
 from app.core.drum_transcriber import transcribe_drums
-from app.core.melody_transcriber import transcribe_melody_fcpe
+from app.core.melody_transcriber import (
+    transcribe_guitar_gaps,
+    transcribe_melody_fcpe,
+    transcribe_vocals_some,
+)
 from app.core.sheet_builder import midi_to_musicxml, render_pdf
 
 
@@ -247,27 +251,49 @@ def run_pipeline(
             if source_is_url:
                 _check_cancel(cancel_event)
                 log("Pobieranie audio z linku (yt-dlp)...")
-                yt_bin = _find_venv_tool("yt-dlp")
                 ffmpeg_path = find_ffmpeg()
                 out_tmpl = str(tmp_dir / "downloaded.%(ext)s")
-                cmd = [
-                    yt_bin, "--no-playlist",
+                base_cmd = [
+                    sys.executable, "-m", "yt_dlp",
+                    "--no-playlist",
                     "--force-ipv4",
-                    "--extractor-args", "youtube:player_client=android_vr,android,ios,web",
+                    "--retries", "3",
+                    "--fragment-retries", "3",
                     "-f", "bestaudio/best",
-                    "-x", "--audio-format", "wav", "--audio-quality", "0",
                     "--no-warnings",
                 ]
                 if ffmpeg_path:
-                    cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
-                cmd.extend(["-o", out_tmpl, source_str])
-                res = _run_cancellable(cmd, cancel_event=cancel_event)
-                if res.returncode != 0:
-                    raise RuntimeError(f"Błąd pobierania yt-dlp: {res.stderr.strip() or res.stdout.strip()}")
-                matches = list(tmp_dir.glob("downloaded*.wav")) or list(tmp_dir.glob("downloaded*"))
-                if not matches:
-                    raise RuntimeError("Nie znaleziono pobranego pliku audio.")
-                raw_audio = matches[0]
+                    base_cmd.extend(["--ffmpeg-location", str(Path(ffmpeg_path).parent)])
+
+                # Try default yt-dlp client first, then fallback player clients if YouTube returns 403
+                strategies = [
+                    [],
+                    ["--extractor-args", "youtube:player_client=tv_embedded,android_vr,web_safari"],
+                    ["--extractor-args", "youtube:player_client=android_vr,android,ios,web"],
+                    ["--extractor-args", "youtube:player_client=mweb,ios"],
+                ]
+                last_err = ""
+                downloaded_ok = False
+                for idx, extra_args in enumerate(strategies):
+                    _check_cancel(cancel_event)
+                    for stale in tmp_dir.glob("downloaded*"):
+                        try:
+                            stale.unlink()
+                        except Exception:
+                            pass
+                    if idx > 0:
+                        log(f"Ponawiam pobieranie z innym klientem YouTube (próba {idx + 1}/{len(strategies)})...")
+                    cmd = [*base_cmd, *extra_args, "-o", out_tmpl, source_str]
+                    res = _run_cancellable(cmd, cancel_event=cancel_event)
+                    matches = [p for p in tmp_dir.glob("downloaded*") if not p.name.endswith(".part")]
+                    if res.returncode == 0 and matches:
+                        raw_audio = matches[0]
+                        downloaded_ok = True
+                        break
+                    last_err = res.stderr.strip() or res.stdout.strip()
+
+                if not downloaded_ok:
+                    raise RuntimeError(f"Błąd pobierania yt-dlp: {last_err}")
             else:
                 assert input_path is not None
                 raw_audio = input_path
@@ -333,16 +359,34 @@ def run_pipeline(
                 if res.returncode != 0 or not tmp_midi.exists():
                     raise RuntimeError(f"Błąd Transkun: {res.stderr.strip()}")
             elif cfg.instrument == "drums":
-                log("Transkrypcja perkusji...")
-                _, eng = transcribe_drums(target_wav, tmp_midi)
+                log(f"Transkrypcja perkusji (ADT_STR) na {device.upper()}...")
+                _, eng = transcribe_drums(target_wav, tmp_midi, device=device, log=log)
                 log(f"Silnik perkusyjny: {eng}")
-            elif cfg.instrument in ("vocals", "violin"):
-                log(f"Transkrypcja ({cfg.instrument}) modelem TorchFCPE na {device.upper()}...")
+            elif cfg.instrument == "vocals":
+                log(f"Transkrypcja wokalu (SOME Conformer) na {device.upper()}...")
                 try:
-                    transcribe_melody_fcpe(target_wav, tmp_midi, instrument=cfg.instrument, device=device)
+                    transcribe_vocals_some(target_wav, tmp_midi, device=device, log=log)
+                except Exception as exc:
+                    log(f"SOME nie powiódł się ({exc}), przełączam na TorchFCPE...")
+                    try:
+                        transcribe_melody_fcpe(target_wav, tmp_midi, instrument="vocals", device=device)
+                    except Exception as exc2:
+                        log(f"FCPE nie powiódł się ({exc2}), przełączam na Basic Pitch...")
+                        _run_basic_pitch(target_wav, tmp_midi, "vocals")
+            elif cfg.instrument == "violin":
+                log(f"Transkrypcja skrzypiec (TorchFCPE + detekcja smyczkowania) na {device.upper()}...")
+                try:
+                    transcribe_melody_fcpe(target_wav, tmp_midi, instrument="violin", device=device)
                 except Exception as exc:
                     log(f"FCPE nie powiódł się ({exc}), przełączam na Basic Pitch...")
-                    _run_basic_pitch(target_wav, tmp_midi, cfg.instrument)
+                    _run_basic_pitch(target_wav, tmp_midi, "violin")
+            elif cfg.instrument == "guitar":
+                log(f"Transkrypcja gitary (GAPS CRNN) na {device.upper()}...")
+                try:
+                    transcribe_guitar_gaps(target_wav, tmp_midi, device=device, log=log)
+                except Exception as exc:
+                    log(f"Model gitarowy GAPS nie powiódł się ({exc}), przełączam na Basic Pitch...")
+                    _run_basic_pitch(target_wav, tmp_midi, "guitar")
             else:
                 log(f"Transkrypcja ({cfg.instrument}) modelem Basic Pitch...")
                 _run_basic_pitch(target_wav, tmp_midi, cfg.instrument)

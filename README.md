@@ -43,8 +43,10 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 | Transkrypcja pianina (Audio → MIDI) | **Transkun v2** (Transformer + Semi-CRF) | [github.com/Yujia-Yan/Transkun](https://github.com/Yujia-Yan/Transkun) |
 | Zapis klasyczny / Rubato (MIDI → XML) | **MIDI2ScoreTransformer** (RoFormer, ISMIR 2024) | [github.com/TimFelixBeyer/MIDI2ScoreTransformer](https://github.com/TimFelixBeyer/MIDI2ScoreTransformer) |
 | Podział na prawą i lewą rękę | **Piano Hand Assignment** (BiLSTM + Transformer) | [github.com/haveyouwantto/piano-hand-assignment](https://github.com/haveyouwantto/piano-hand-assignment) |
-| Transkrypcja wokalu i skrzypiec | **TorchFCPE** (Fast Context-based Pitch Estimator) | [github.com/CNChTu/FCPE](https://github.com/CNChTu/FCPE) |
-| Transkrypcja gitary | **Spotify Basic Pitch** (ONNX) | [github.com/spotify/basic-pitch](https://github.com/spotify/basic-pitch) |
+| Transkrypcja wokalu | **SOME** (Singing-Oriented MIDI Extractor) + **TorchFCPE** | [github.com/openvpi/SOME](https://github.com/openvpi/SOME) |
+| Transkrypcja skrzypiec | **TorchFCPE** + detekcja smyczkowania | [github.com/CNChTu/FCPE](https://github.com/CNChTu/FCPE) |
+| Transkrypcja gitary | **GAPS CRNN** (`hf_midi_transcription`) + Basic Pitch | [github.com/xavriley/hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription) |
+| Transkrypcja perkusji | **ADT_STR** (Transformer, 2026) | [github.com/pier-maker92/ADT_STR](https://github.com/pier-maker92/ADT_STR) |
 | Separacja instrumentów (6-stem / wokal) | **BS-RoFormer-SW** & **BS-RoFormer Vocals** (`audio-separator`) | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
 | Renowacja nagrań (De-Noise / De-Reverb) | **Mel-Band RoFormer De-Noise** & **BS-RoFormer De-Reverb** | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
 | Skład nut (MusicXML + PDF) | **MuseScore Studio** + **music21** | [musescore.org/pl/download](https://musescore.org/pl/download) |
@@ -58,7 +60,23 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 1. Zainstaluj darmowy **[MuseScore Studio](https://musescore.org/pl/download)**.
 2. Uruchom instalator **`NutySetup.exe`**:
    - sam pobiera przenośne `uv`, Pythona 3.11, `ffmpeg` oraz PyTorch (automatycznie wykrywa kartę **NVIDIA CUDA** lub instaluje wersję **CPU**),
+   - nie wymaga kompilatora C/C++ ani ręcznej instalacji Pythona.
 3. **Odinstalowanie:** przez **Ustawienia Windows → Aplikacje → Nuty** albo skrót **Odinstaluj Nuty** w Menu Start.
+
+---
+
+## Uruchomienie na Linuxie
+
+1. Zainstaluj `ffmpeg` oraz **[MuseScore Studio](https://musescore.org/pl/download)** (np. na Debian/Ubuntu: `sudo apt install ffmpeg musescore3` lub AppImage MuseScore 4).
+2. Pobierz repozytorium i uruchom jednym poleceniem:
+   ```bash
+   git clone https://github.com/alternator0/nuty.git
+   cd nuty
+   ./nuty.sh
+   ```
+   - Przy **pierwszym uruchomieniu** skrypt `./nuty.sh` sam pobierze `uv`, stworzy środowisko Python 3.11, wykryje kartę NVIDIA (CUDA) lub zainstaluje lekką wersję CPU i uruchomi aplikację GUI (bez potrzeby kompilatora C/C++).
+   - Kolejne uruchomienia (`./nuty.sh`) otwierają program od razu.
+   - Aby przeinstalować środowisko od zera: `./nuty.sh --reinstall`.
 
 ---
 

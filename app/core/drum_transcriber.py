@@ -1,20 +1,100 @@
 """Local drum transcription (Audio -> GM Drum MIDI).
 
-Uses ADTOF (if installed) as primary SOTA model, with a built-in multi-band
-spectral onset & transient classifier fallback using librosa/scipy so drums
-work reliably out of the box on any machine.
+Primary SOTA neural model: ADT_STR (Transformer, Pierfrancesco/adt-str, 2026)
+with lazy SafeTensors download (~275 MB) into the local Nuty models cache.
+Fallback: ADTOF CLI (if installed) or multi-band spectral onset classifier.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from typing import Callable, Optional
 
 import librosa
 import numpy as np
 import pretty_midi
 from scipy.signal import butter, sosfiltfilt
+
+
+ADT_STR_REPO_ID = "Pierfrancesco/adt-str"
+
+
+def _get_adt_str_cache_dir() -> Path:
+    if sys.platform == "win32":
+        base = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Nuty" / "models"
+    else:
+        base = Path.home() / ".cache" / "nuty" / "models"
+    return base / "adt_str"
+
+
+def _ensure_adt_str_weights(log: Callable[[str], None] = print) -> Path:
+    cache_dir = _get_adt_str_cache_dir()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    weights = cache_dir / "model.safetensors"
+    cfg_file = cache_dir / "adt_config.yaml"
+    if weights.exists() and weights.stat().st_size > 100_000_000 and cfg_file.exists():
+        return cache_dir
+
+    log("Pobieranie wag ADT_STR z Hugging Face (275 MB, jednorazowo)...")
+    from huggingface_hub import snapshot_download
+
+    snapshot_download(
+        repo_id=ADT_STR_REPO_ID,
+        local_dir=str(cache_dir),
+        allow_patterns=["adt_config.yaml", "config.json", "model.safetensors"],
+    )
+    log("Pobrano wagi ADT_STR.")
+    return cache_dir
+
+
+def _transcribe_drums_adt_str(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> Path:
+    """Transcribe drum audio using the ADT_STR Transformer model (2026)."""
+    import torch
+
+    model_dir = _ensure_adt_str_weights(log=log)
+    dev = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
+
+    adt_dir = str(Path(__file__).resolve().parent / "adt_str")
+    # Isolate top-level module names ('config', 'model', 'utils', 'modules') from other vendored packages
+    saved_modules: dict[str, object] = {}
+    conflict_prefixes = ("config", "model", "build_model", "adt_transcriber", "modules", "utils")
+    for mod_name in list(sys.modules.keys()):
+        if mod_name in conflict_prefixes or any(mod_name.startswith(p + ".") for p in conflict_prefixes):
+            saved_modules[mod_name] = sys.modules.pop(mod_name)
+
+    added_path = False
+    if adt_dir not in sys.path:
+        sys.path.insert(0, adt_dir)
+        added_path = True
+
+    try:
+        from adt_transcriber import ADTTranscriber
+
+        log(f"Transkrypcja perkusji (ADT_STR Transformer) na {dev.upper()}...")
+        transcriber = ADTTranscriber.from_pretrained(str(model_dir), device=dev)
+        out_dir = output_midi.parent
+        out_dir.mkdir(parents=True, exist_ok=True)
+        generated = transcriber._transcribe_path(str(audio_path), str(output_midi))
+        gen_path = Path(generated)
+        if gen_path.resolve() != output_midi.resolve() and gen_path.exists():
+            shutil.move(str(gen_path), str(output_midi))
+        return output_midi
+    finally:
+        if added_path and adt_dir in sys.path:
+            sys.path.remove(adt_dir)
+        for mod_name in list(sys.modules.keys()):
+            if mod_name in conflict_prefixes or any(mod_name.startswith(p + ".") for p in conflict_prefixes):
+                sys.modules.pop(mod_name, None)
+        sys.modules.update(saved_modules)
 
 
 def _bandpass(y: np.ndarray, sr: int, low: float, high: float) -> np.ndarray:
@@ -58,7 +138,7 @@ def _detect_band_onsets(
 
 
 def _transcribe_drums_spectral(audio_path: Path, output_midi: Path) -> Path:
-    """Multi-band percussive onset & spectral drum transcriber."""
+    """Fallback multi-band percussive onset & spectral drum transcriber."""
     y, sr = librosa.load(str(audio_path), sr=44100, mono=True)
     _, y_perc = librosa.effects.hpss(y, margin=2.0)
 
@@ -113,12 +193,24 @@ def _transcribe_drums_spectral(audio_path: Path, output_midi: Path) -> Path:
     return output_midi
 
 
-def transcribe_drums(audio_path: Path, output_midi: Path) -> tuple[Path, str]:
+def transcribe_drums(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> tuple[Path, str]:
     """Transcribe drum audio to GM MIDI. Returns (midi_path, engine_name)."""
+    try:
+        _transcribe_drums_adt_str(audio_path, output_midi, device=device, log=log)
+        if output_midi.exists() and output_midi.stat().st_size > 0:
+            return output_midi, "ADT_STR (Transformer)"
+    except Exception as exc:
+        log(f"ADT_STR nie powiódł się ({exc}), przełączam na zapasowy detektor...")
+
     adtof_cli = shutil.which("adtof-transcribe")
     if adtof_cli:
         res = subprocess.run(
-            [adtof_cli, "--audio_path", str(audio_path), "--output_path", str(output_midi)],
+            [adtof_cli, str(audio_path), str(output_midi)],
             capture_output=True,
             text=True,
         )
@@ -126,4 +218,4 @@ def transcribe_drums(audio_path: Path, output_midi: Path) -> tuple[Path, str]:
             return output_midi, "ADTOF"
 
     _transcribe_drums_spectral(audio_path, output_midi)
-    return output_midi, "Multi-band Percussive ADT"
+    return output_midi, "Multi-band Percussive ADT (fallback)"

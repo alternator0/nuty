@@ -1,8 +1,14 @@
-"""High-accuracy monophonic melody transcription for vocals & violin using TorchFCPE."""
+"""High-accuracy transcription for vocals (SOME + TorchFCPE), violin (TorchFCPE + bow-onset),
+and guitar (hf_midi_transcription GAPS CRNN)."""
 
 from __future__ import annotations
 
+import os
+import sys
+import urllib.request
+import zipfile
 from pathlib import Path
+from typing import Callable
 
 import librosa
 import numpy as np
@@ -11,12 +17,22 @@ import torch
 from scipy.ndimage import median_filter
 
 
+SOME_ZIP_URL = (
+    "https://github.com/openvpi/SOME/releases/download/"
+    "v1.0.0-baseline/0119_continuous128_5spk.zip"
+)
+GUITAR_GAPS_REPO = "xavriley/midi-transcription-models"
+GUITAR_GAPS_FILE = "guitar-gaps.pth"
+
 PRESETS = {
     "vocals": {
         "f0_min": 75.0,
         "f0_max": 1150.0,
         "threshold": 0.012,
         "min_note_sec": 0.09,
+        "onset_delta": 0.35,
+        "onset_wait": 16,
+        "energy_ratio": 1.45,
         "program": 52,
         "name": "Vocals",
     },
@@ -24,11 +40,163 @@ PRESETS = {
         "f0_min": 190.0,
         "f0_max": 3200.0,
         "threshold": 0.008,
-        "min_note_sec": 0.07,
+        "min_note_sec": 0.06,
+        "onset_delta": 0.22,
+        "onset_wait": 10,
+        "energy_ratio": 1.25,
         "program": 40,
         "name": "Violin",
     },
 }
+
+
+def _models_cache_root() -> Path:
+    if sys.platform == "win32":
+        return Path(os.environ.get("LOCALAPPDATA", Path.home())) / "Nuty" / "models"
+    return Path.home() / ".cache" / "nuty" / "models"
+
+
+def _ensure_some_checkpoint(log: Callable[[str], None] = print) -> tuple[Path, Path]:
+    """Lazy-download SOME V1 baseline checkpoint (~435 MB) and return (ckpt_path, config_path)."""
+    cache_dir = _models_cache_root() / "some_vocal"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+
+    existing_ckpts = list(cache_dir.rglob("*.ckpt"))
+    if existing_ckpts:
+        ckpt = existing_ckpts[0]
+        cfg = ckpt.with_name("config.yaml")
+        if cfg.exists():
+            return ckpt, cfg
+
+    log("Pobieranie wag modelu wokalnego SOME (435 MB, jednorazowo)...")
+    zip_path = cache_dir / "some_v1.zip.part"
+    req = urllib.request.Request(SOME_ZIP_URL, headers={"User-Agent": "Nuty/1.2"})
+    with urllib.request.urlopen(req, timeout=240) as resp, open(zip_path, "wb") as f:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            f.write(chunk)
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(cache_dir)
+    try:
+        zip_path.unlink()
+    except Exception:
+        pass
+
+    ckpts = list(cache_dir.rglob("*.ckpt"))
+    if not ckpts:
+        raise RuntimeError("Nie znaleziono pliku .ckpt w pobranym archiwum SOME.")
+    ckpt = ckpts[0]
+    cfg = ckpt.with_name("config.yaml")
+    if not cfg.exists():
+        raise RuntimeError("Nie znaleziono pliku config.yaml obok checkpointu SOME.")
+    log("Pobrano wagi modelu wokalnego SOME.")
+    return ckpt, cfg
+
+
+def transcribe_vocals_some(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> Path:
+    """Transcribe singing voice to MIDI using SOME (Singing-Oriented MIDI Extractor)."""
+    import yaml
+
+    ckpt_path, cfg_path = _ensure_some_checkpoint(log=log)
+    dev = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
+
+    some_dir = str(Path(__file__).resolve().parent / "some_vocal")
+    saved_modules: dict[str, object] = {}
+    conflict_prefixes = ("inference", "modules", "utils")
+    for mod_name in list(sys.modules.keys()):
+        if mod_name in conflict_prefixes or any(mod_name.startswith(p + ".") for p in conflict_prefixes):
+            saved_modules[mod_name] = sys.modules.pop(mod_name)
+
+    added_path = False
+    if some_dir not in sys.path:
+        sys.path.insert(0, some_dir)
+        added_path = True
+
+    try:
+        from inference.me_infer import MIDIExtractionInference
+        from utils.infer_utils import build_midi_file
+        from utils.slicer2 import Slicer
+
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            config = yaml.safe_load(f)
+
+        log(f"Transkrypcja wokalu (SOME Conformer) na {dev.upper()}...")
+        infer_ins = MIDIExtractionInference(config=config, model_path=ckpt_path, device=dev)
+        sr = int(config.get("audio_sample_rate", 44100))
+        waveform, _ = librosa.load(str(audio_path), sr=sr, mono=True)
+        if len(waveform) == 0:
+            raise ValueError("Plik audio jest pusty.")
+
+        slicer = Slicer(sr=sr, max_sil_kept=1000)
+        chunks = slicer.slice(waveform)
+        if not chunks:
+            chunks = [{"offset": 0.0, "waveform": waveform}]
+
+        midis = infer_ins.infer([c["waveform"] for c in chunks])
+        midi_file = build_midi_file([c["offset"] for c in chunks], midis, tempo=120.0)
+        midi_file.save(str(output_midi))
+        return output_midi
+    finally:
+        if added_path and some_dir in sys.path:
+            sys.path.remove(some_dir)
+        for mod_name in list(sys.modules.keys()):
+            if mod_name in conflict_prefixes or any(mod_name.startswith(p + ".") for p in conflict_prefixes):
+                sys.modules.pop(mod_name, None)
+        sys.modules.update(saved_modules)
+
+
+def transcribe_guitar_gaps(
+    audio_path: Path,
+    output_midi: Path,
+    device: str = "auto",
+    log: Callable[[str], None] = print,
+) -> Path:
+    """Transcribe guitar audio using dedicated GAPS CRNN (hf_midi_transcription)."""
+    from hf_midi_transcription import MidiTranscriptionModel
+    from huggingface_hub import hf_hub_download
+
+    cache_dir = _models_cache_root() / "guitar_gaps"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_local = cache_dir / GUITAR_GAPS_FILE
+    if not (ckpt_local.exists() and ckpt_local.stat().st_size > 20_000_000):
+        log("Pobieranie wag modelu gitarowego GAPS (99 MB, jednorazowo)...")
+        downloaded = hf_hub_download(
+            repo_id=GUITAR_GAPS_REPO,
+            filename=GUITAR_GAPS_FILE,
+            local_dir=str(cache_dir),
+        )
+        ckpt_local = Path(downloaded)
+        log("Pobrano wagi modelu gitarowego GAPS.")
+
+    dev = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
+    log(f"Transkrypcja gitary (GAPS CRNN) na {dev.upper()}...")
+
+    # PyTorch 2.6 defaults weights_only=True; .pth checkpoint needs weights_only=False
+    _orig_load = torch.load
+
+    def _patched_load(*args, **kwargs):
+        kwargs["weights_only"] = False
+        return _orig_load(*args, **kwargs)
+
+    torch.load = _patched_load
+    try:
+        model = MidiTranscriptionModel(
+            instrument="guitar",
+            checkpoint_path=str(ckpt_local),
+            device=dev,
+        )
+        model.transcribe(str(audio_path), str(output_midi))
+    finally:
+        torch.load = _orig_load
+    return output_midi
 
 
 def _extract_f0_chunked(
@@ -74,6 +242,7 @@ def transcribe_melody_fcpe(
     instrument: str = "vocals",
     device: str = "auto",
 ) -> Path:
+    """Transcribe monophonic melody (violin / vocals fallback) with TorchFCPE + bow/articulation onset splitting."""
     preset = PRESETS.get(instrument, PRESETS["vocals"])
     dev = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
 
@@ -116,27 +285,34 @@ def transcribe_melody_fcpe(
         while j < n_frames and voiced[j]:
             j += 1
         seg_pitch = midi_cont[i:j]
-        smoothed = median_filter(seg_pitch, size=5, mode="nearest") if len(seg_pitch) >= 5 else seg_pitch
+        # Slightly tighter smoothing for violin so fast ornaments stay crisp
+        med_win = 3 if instrument == "violin" else 5
+        smoothed = median_filter(seg_pitch, size=med_win, mode="nearest") if len(seg_pitch) >= med_win else seg_pitch
         midi_quant[i:j] = np.round(smoothed).astype(np.int32)
         i = j
 
-    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length)[:n_frames]
+    # Spectral flux onset envelope (sensitive to violin bow-changes on repeated pitches)
+    onset_env = librosa.onset.onset_strength(y=y, sr=sr, hop_length=hop_length, aggregate=np.median)[:n_frames]
     onset_max = float(np.max(onset_env)) if len(onset_env) else 1.0
     raw_peaks = librosa.util.peak_pick(
         onset_env / max(onset_max, 1e-6),
-        pre_max=5,
-        post_max=5,
-        pre_avg=8,
-        post_avg=8,
-        delta=0.38,
-        wait=18,
+        pre_max=4,
+        post_max=4,
+        pre_avg=7,
+        post_avg=7,
+        delta=preset["onset_delta"],
+        wait=preset["onset_wait"],
     )
     onset_peaks: set[int] = set()
+    e_ratio = preset["energy_ratio"]
     for p_idx in raw_peaks.tolist():
         if p_idx >= 4 and p_idx + 3 < n_frames:
             pre_min = float(np.min(rms_norm[p_idx - 4:p_idx]))
             post_max = float(np.max(rms_norm[p_idx:p_idx + 4]))
-            if post_max > pre_min * 1.45:
+            # For violin, accept either energy rise OR strong spectral flux dip (bow-change)
+            if post_max > pre_min * e_ratio or (
+                instrument == "violin" and (onset_env[p_idx] / max(onset_max, 1e-6)) > 0.35
+            ):
                 onset_peaks.add(p_idx)
 
     min_frames = max(3, int(round(preset["min_note_sec"] / frame_sec)))

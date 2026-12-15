@@ -24,19 +24,20 @@ function Download-File {
     Invoke-WebRequest -Uri $Url -OutFile $OutFile -UseBasicParsing
 }
 
-function Test-NvidiaGpu {
-    # 1. Check WMI / CIM video controllers (works even when nvidia-smi is not in PATH)
+function Get-NvidiaCudaTag {
+    # Returns "cu124", "cu118", or "" (no compatible NVIDIA GPU)
+    $hasNvidia = $false
     try {
         $gpus = Get-CimInstance -ClassName Win32_VideoController -ErrorAction SilentlyContinue
         foreach ($gpu in $gpus) {
             if ($gpu.Name -match "NVIDIA") {
                 Write-Host "  Wykryto GPU: $($gpu.Name)" -ForegroundColor Green
-                return $true
+                $hasNvidia = $true
+                break
             }
         }
     } catch {}
 
-    # 2. Check standard nvidia-smi.exe paths
     $smiPaths = @(
         "C:\Windows\System32\nvidia-smi.exe",
         "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe"
@@ -47,15 +48,29 @@ function Test-NvidiaGpu {
     foreach ($p in $smiPaths) {
         if (Test-Path $p) {
             try {
-                $out = & $p --query-gpu=name --format=csv,noheader 2>$null
-                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($out)) {
-                    Write-Host "  Wykryto GPU (nvidia-smi): $($out.Trim())" -ForegroundColor Green
-                    return $true
+                $fullOut = (& $p 2>$null) -join "`n"
+                if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($fullOut)) {
+                    $hasNvidia = $true
+                    if ($fullOut -match "CUDA Version:\s*(\d+)\.(\d+)") {
+                        $maj = [int]$Matches[1]
+                        $min = [int]$Matches[2]
+                        Write-Host "  Wersja sterownika CUDA: $maj.$min" -ForegroundColor Green
+                        if ($maj -gt 12 -or ($maj -eq 12 -and $min -ge 4)) {
+                            return "cu124"
+                        } elseif ($maj -gt 11 -or ($maj -eq 11 -and $min -ge 8)) {
+                            return "cu118"
+                        } else {
+                            Write-Host "  Sterownik CUDA ($maj.$min) starszy niz 11.8 - uzywam CPU." -ForegroundColor Yellow
+                            return ""
+                        }
+                    }
                 }
             } catch {}
         }
     }
-    return $false
+    # If NVIDIA card detected via WMI without nvidia-smi version info, prefer cu118 (supports GTX 1050 Ti..RTX 4090)
+    if ($hasNvidia) { return "cu118" }
+    return ""
 }
 
 Write-Host "=============================================" -ForegroundColor Cyan
@@ -107,23 +122,29 @@ $venvDir = "$InstallDir\.venv"
 & $uvExe venv $venvDir --python 3.11 --clear
 $venvPython = "$venvDir\Scripts\python.exe"
 
-# 4. Detect NVIDIA GPU and install PyTorch + AI packages
-$hasNvidia = Test-NvidiaGpu
-if ($hasNvidia) {
-    Write-Host "[4/6] Instalacja PyTorch CUDA 12.4 + modeli AI..." -ForegroundColor Green
-    & $uvExe pip install --no-cache --python $venvPython --index-url "https://download.pytorch.org/whl/cu124" `
-        "torch==2.6.0+cu124" "torchaudio==2.6.0+cu124"
+# 4. Detect NVIDIA GPU + CUDA driver version and install PyTorch + AI packages
+$cudaTag = Get-NvidiaCudaTag
+if ($cudaTag) {
+    Write-Host "[4/6] Instalacja PyTorch ($cudaTag) + modeli AI..." -ForegroundColor Green
+    & $uvExe pip install --no-cache --python $venvPython --index-url "https://download.pytorch.org/whl/$cudaTag" `
+        "torch==2.6.0+$cudaTag" "torchaudio==2.6.0+$cudaTag"
 } else {
-    Write-Host "[4/6] Brak karty NVIDIA - instalacja lekkiej wersji PyTorch CPU + modeli AI..." -ForegroundColor Yellow
+    Write-Host "[4/6] Brak wspieranej karty NVIDIA - instalacja lekkiej wersji PyTorch CPU + modeli AI..." -ForegroundColor Yellow
     & $uvExe pip install --no-cache --python $venvPython --index-url "https://download.pytorch.org/whl/cpu" `
         "torch==2.6.0+cpu" "torchaudio==2.6.0+cpu"
 }
 
 & $uvExe pip install --no-cache --no-upgrade --python $venvPython `
-    "setuptools<81" customtkinter windnd audio-separator transkun torchfcpe onnxruntime music21 pretty-midi mido librosa soundfile pydub resampy mir-eval rich yt-dlp huggingface-hub
+    "setuptools<81" customtkinter windnd audio-separator torchfcpe torchlibrosa onnxruntime moduleconf soxr scipy matplotlib tqdm music21 pretty-midi mido librosa soundfile pydub resampy mir-eval rich yt-dlp huggingface-hub transformers pytorch-lightning pandas
 
+# Install transkun, basic-pitch, piano-hand-assignment, and guitar GAPS with --no-deps so
+# optional training-only C/C++ packages like 'ncls' (no Windows/Linux wheels)
+# are never compiled on machines without a C++ compiler.
 & $uvExe pip install --no-cache --no-deps --python $venvPython `
-    basic-pitch "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip"
+    "transkun>=2.0.1" basic-pitch `
+    "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip" `
+    "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip" `
+    "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip"
 
 # 5. Download portable ffmpeg.exe & ffprobe.exe (with fallback mirrors)
 $ffmpegExe = "$InstallDir\bin\ffmpeg.exe"
@@ -228,7 +249,7 @@ try {
     New-Item -Path $regPath -Force | Out-Null
 }
 Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Nuty"
-Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.0.2"
+Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.2.0"
 Set-ItemProperty -Path $regPath -Name "Publisher" -Value "Konrad Fraczek"
 Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $InstallDir
 if (Test-Path $iconPath) { Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value $iconPath }

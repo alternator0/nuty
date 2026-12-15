@@ -103,10 +103,15 @@ def apply_update(update_info: dict, log: Callable[[str], None] = print) -> None:
                 shutil.rmtree(dst_assets)
             shutil.copytree(src_root / "assets", dst_assets)
 
-        for fname in ("pyproject.toml", "version.json"):
+        for fname in ("pyproject.toml", "version.json", "nuty.sh"):
             src_f = src_root / fname
             if src_f.exists():
                 shutil.copy2(src_f, APP_ROOT / fname)
+                if fname == "nuty.sh" and sys.platform != "win32":
+                    try:
+                        os.chmod(APP_ROOT / fname, 0o755)
+                    except Exception:
+                        pass
 
         # If dependencies changed, run local uv to install only new/missing packages
         new_pyproject = (APP_ROOT / "pyproject.toml").read_text(encoding="utf-8") if (APP_ROOT / "pyproject.toml").exists() else ""
@@ -118,6 +123,18 @@ def apply_update(update_info: dict, log: Callable[[str], None] = print) -> None:
                 flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
                 subprocess.run(
                     [uv_cmd, "pip", "install", "--no-cache", "--no-upgrade", "--python", sys.executable, "-e", str(APP_ROOT)],
+                    capture_output=True,
+                    text=True,
+                    creationflags=flags,
+                )
+                subprocess.run(
+                    [
+                        uv_cmd, "pip", "install", "--no-cache", "--no-deps", "--python", sys.executable,
+                        "transkun>=2.0.1", "basic-pitch",
+                        "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip",
+                        "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip",
+                        "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip",
+                    ],
                     capture_output=True,
                     text=True,
                     creationflags=flags,

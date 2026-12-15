@@ -3,7 +3,7 @@
 
 !include "MUI2.nsh"
 
-Name "Nuty 1.1.0"
+Name "Nuty 1.2.0"
 OutFile "..\dist\NutySetup.exe"
 Unicode True
 InstallDir "$PROGRAMFILES32\Nuty"
