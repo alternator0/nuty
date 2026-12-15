@@ -57,7 +57,7 @@ MODEL_CREDITS = [
     ("Wokal (Audio → MIDI)", "SOME (Singing-Oriented MIDI Extractor) + TorchFCPE", "https://github.com/openvpi/SOME"),
     ("Skrzypce (Audio → MIDI)", "TorchFCPE + detekcja smyczkowania", "https://github.com/CNChTu/FCPE"),
     ("Gitara (Audio → MIDI)", "GAPS CRNN (hf_midi_transcription) + Basic Pitch", "https://github.com/xavriley/hf_midi_transcription"),
-    ("Perkusja (Audio → MIDI)", "ADT_STR (Transformer, 2026)", "https://github.com/pier-maker92/ADT_STR"),
+    ("Perkusja (Audio → MIDI)", "ADTOF Frame_RNN (PyTorch, 2023)", "https://github.com/xavriley/ADTOF-pytorch"),
     ("Separacja instrumentów", "BS-RoFormer-SW (6-stem) & BS-RoFormer Vocals", "https://github.com/nomadkaraoke/python-audio-separator"),
     ("Renowacja nagrań", "Mel-Band RoFormer De-Noise + BS-RoFormer De-Reverb", "https://github.com/nomadkaraoke/python-audio-separator"),
     ("Skład nut (PDF / XML)", "MuseScore Studio + music21", "https://musescore.org/pl/download"),
@@ -545,16 +545,12 @@ class NutyApp(ctk.CTk):
     def _on_instrument_change(self, choice: str) -> None:
         is_piano = choice == "Pianino"
         is_drums = choice == "Perkusja"
-        if is_drums:
-            self.rhythm_lbl.grid_remove()
-            self.rhythm_menu.grid_remove()
-        else:
-            self.rhythm_lbl.grid()
-            self.rhythm_menu.grid()
-            allowed_rhythm = [lbl for lbl, code in RHYTHM_MODE_OPTIONS if is_piano or code != "rubato"]
-            self.rhythm_menu.configure(values=allowed_rhythm)
-            if self.rhythm_mode_var.get() not in allowed_rhythm:
-                self.rhythm_mode_var.set(allowed_rhythm[0])
+        self.rhythm_lbl.grid()
+        self.rhythm_menu.grid()
+        allowed_rhythm = [lbl for lbl, code in RHYTHM_MODE_OPTIONS if is_piano or code != "rubato"]
+        self.rhythm_menu.configure(values=allowed_rhythm)
+        if self.rhythm_mode_var.get() not in allowed_rhythm:
+            self.rhythm_mode_var.set(allowed_rhythm[0])
         self._on_rhythm_mode_change(self.rhythm_mode_var.get())
         self.chords_cb.configure(state="disabled" if is_drums else "normal")
         if is_drums:

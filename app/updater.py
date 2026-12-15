@@ -134,6 +134,7 @@ def apply_update(update_info: dict, log: Callable[[str], None] = print) -> None:
                         "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip",
                         "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip",
                         "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip",
+                        "https://github.com/xavriley/ADTOF-pytorch/archive/refs/heads/main.zip",
                     ],
                     capture_output=True,
                     text=True,

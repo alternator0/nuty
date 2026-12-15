@@ -101,7 +101,8 @@ install_env() {
         "transkun>=2.0.1" basic-pitch \
         "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip" \
         "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip" \
-        "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip"
+        "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip" \
+        "https://github.com/xavriley/ADTOF-pytorch/archive/refs/heads/main.zip"
 
     echo
     echo "Instalacja zakończona pomyślnie!"

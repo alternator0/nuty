@@ -144,7 +144,8 @@ if ($cudaTag) {
     "transkun>=2.0.1" basic-pitch `
     "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip" `
     "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip" `
-    "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip"
+    "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip" `
+    "https://github.com/xavriley/ADTOF-pytorch/archive/refs/heads/main.zip"
 
 # 5. Download portable ffmpeg.exe & ffprobe.exe (with fallback mirrors)
 $ffmpegExe = "$InstallDir\bin\ffmpeg.exe"
@@ -249,7 +250,7 @@ try {
     New-Item -Path $regPath -Force | Out-Null
 }
 Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Nuty"
-Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.2.0"
+Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.2.1"
 Set-ItemProperty -Path $regPath -Name "Publisher" -Value "Konrad Fraczek"
 Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $InstallDir
 if (Test-Path $iconPath) { Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value $iconPath }

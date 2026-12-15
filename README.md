@@ -46,7 +46,7 @@ Wszystkie modele AI działają **lokalnie na komputerze użytkownika** — autom
 | Transkrypcja wokalu | **SOME** (Singing-Oriented MIDI Extractor) + **TorchFCPE** | [github.com/openvpi/SOME](https://github.com/openvpi/SOME) |
 | Transkrypcja skrzypiec | **TorchFCPE** + detekcja smyczkowania | [github.com/CNChTu/FCPE](https://github.com/CNChTu/FCPE) |
 | Transkrypcja gitary | **GAPS CRNN** (`hf_midi_transcription`) + Basic Pitch | [github.com/xavriley/hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription) |
-| Transkrypcja perkusji | **ADT_STR** (Transformer, 2026) | [github.com/pier-maker92/ADT_STR](https://github.com/pier-maker92/ADT_STR) |
+| Transkrypcja perkusji | **ADTOF Frame_RNN** (`ADTOF-pytorch`, 2023) | [github.com/xavriley/ADTOF-pytorch](https://github.com/xavriley/ADTOF-pytorch) |
 | Separacja instrumentów (6-stem / wokal) | **BS-RoFormer-SW** & **BS-RoFormer Vocals** (`audio-separator`) | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
 | Renowacja nagrań (De-Noise / De-Reverb) | **Mel-Band RoFormer De-Noise** & **BS-RoFormer De-Reverb** | [github.com/nomadkaraoke/python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator) |
 | Skład nut (MusicXML + PDF) | **MuseScore Studio** + **music21** | [musescore.org/pl/download](https://musescore.org/pl/download) |

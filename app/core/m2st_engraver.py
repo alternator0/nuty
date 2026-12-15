@@ -204,7 +204,7 @@ def _infer_chunked(x: dict[str, torch.Tensor], model, overlap: int = 64, chunk: 
                 k: v[:, -overlap:] if k != "pad" else v[:, -overlap:, 0]
                 for k, v in y_full.items()
             }
-            with torch.autocast(device_type=dev_type):
+            with torch.autocast(device_type=dev_type, enabled=(dev_type == "cuda")):
                 y_hat = model.generate(x=x_chunk, y=y_hat_prev, top_k=1, max_length=chunk, kv_cache=True)
             y_hat = {k: v[:, overlap:] for k, v in y_hat.items()}
 

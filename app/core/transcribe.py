@@ -359,7 +359,7 @@ def run_pipeline(
                 if res.returncode != 0 or not tmp_midi.exists():
                     raise RuntimeError(f"Błąd Transkun: {res.stderr.strip()}")
             elif cfg.instrument == "drums":
-                log(f"Transkrypcja perkusji (ADT_STR) na {device.upper()}...")
+                log(f"Transkrypcja perkusji (ADTOF Frame_RNN) na {device.upper()}...")
                 _, eng = transcribe_drums(target_wav, tmp_midi, device=device, log=log)
                 log(f"Silnik perkusyjny: {eng}")
             elif cfg.instrument == "vocals":

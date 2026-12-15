@@ -726,6 +726,55 @@ def _build_pll_warp(
     return _warp, bpm0
 
 
+def _clean_drum_notes_for_engraving(
+    notes: list[pretty_midi.Note],
+    bpm: float,
+    fill_gaps_beats: float = 1.0,
+) -> list[pretty_midi.Note]:
+    """Snap drum hits to a clean 1/16th beat grid with crisp beam durations (zero 32nd/64th rest spam)."""
+    if not notes:
+        return []
+    beat_sec = 60.0 / max(bpm, 40.0)
+    sorted_n = sorted(notes, key=lambda n: (n.start, n.pitch))
+    slices: list[list[pretty_midi.Note]] = [[sorted_n[0]]]
+    for n in sorted_n[1:]:
+        if (n.start - slices[-1][0].start) <= 0.035:
+            slices[-1].append(n)
+        else:
+            slices.append([n])
+
+    snapped_b: list[float] = []
+    for grp in slices:
+        sb = grp[0].start / beat_sec
+        s8 = round(sb * 2.0) / 2.0
+        s16 = round(sb * 4.0) / 4.0
+        q_sb = s8 if abs(sb - s8) <= 0.10 else s16
+        if snapped_b and q_sb <= snapped_b[-1]:
+            slices[len(snapped_b) - 1].extend(grp)
+            snapped_b.append(-1.0)
+        else:
+            snapped_b.append(max(0.0, q_sb))
+
+    valid_slices = [(sb, grp) for sb, grp in zip(snapped_b, slices) if sb >= 0.0]
+    cleaned: list[pretty_midi.Note] = []
+    for i, (sb, grp) in enumerate(valid_slices):
+        next_sb = valid_slices[i + 1][0] if i + 1 < len(valid_slices) else None
+        if next_sb is not None:
+            gap = next_sb - sb
+            dur_b = gap if gap <= fill_gaps_beats else (0.5 if gap >= 0.5 else 0.25)
+        else:
+            dur_b = 0.5
+
+        start_s = sb * beat_sec
+        end_s = max(start_s + 0.03, (sb + dur_b) * beat_sec)
+        by_pitch: dict[int, int] = {}
+        for n in grp:
+            by_pitch[n.pitch] = max(by_pitch.get(n.pitch, 0), n.velocity)
+        for pitch, vel in sorted(by_pitch.items()):
+            cleaned.append(pretty_midi.Note(velocity=vel, pitch=pitch, start=start_s, end=end_s))
+    return cleaned
+
+
 def _write_prepared_midi(
     out_midi: Path,
     instrument_name: str,
@@ -733,6 +782,7 @@ def _write_prepared_midi(
     rh_notes: list[pretty_midi.Note],
     lh_notes: Optional[list[pretty_midi.Note]] = None,
     time_sig: str = "auto",
+    clean_drums: bool = True,
 ) -> None:
     pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
     ts_tuple = _parse_time_sig(time_sig)
@@ -756,7 +806,7 @@ def _write_prepared_midi(
             name=instrument_name.capitalize(),
         )
         inst.notes = (
-            sorted(rh_notes, key=lambda n: (n.start, n.pitch))
+            (_clean_drum_notes_for_engraving(rh_notes, bpm) if clean_drums else sorted(rh_notes, key=lambda n: (n.start, n.pitch)))
             if is_drum
             else _clean_midi_notes_for_engraving(rh_notes, bpm)
         )
@@ -817,7 +867,7 @@ def midi_to_musicxml(
     min_start = min(n.start for n in all_notes)
     shift = min_start if (trim_silence and min_start > 0.05) else 0.0
 
-    use_pll = rhythm_mode == "pll" and instrument_name != "drums"
+    use_pll = rhythm_mode == "pll"
     if use_pll:
         pll_warp, pll_bpm = _build_pll_warp(all_notes, detected_bpm)
         if not bpm:
@@ -892,6 +942,7 @@ def midi_to_musicxml(
                 rh_notes=rh_notes,
                 lh_notes=lh_notes if instrument_name == "piano" else None,
                 time_sig=time_sig,
+                clean_drums=use_pll,
             )
             try:
                 res = _run_mscore(mscore, ["-o", str(musicxml_path), str(prepared_mid)], tmp_dir, timeout=90)
