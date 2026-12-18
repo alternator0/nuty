@@ -52,6 +52,12 @@ TIME_SIG_OPTIONS = [
     ("2/4", "2/4"),
 ]
 
+TAB_MODE_OPTIONS = [
+    ("Nuty (pięciolinia)", "notation"),
+    ("Tylko tabulatura (TAB)", "tab"),
+    ("Nuty + tabulatura (TAB)", "both"),
+]
+
 MODEL_CREDITS = [
     ("Pianino (Audio → MIDI)", "Transkun v2 (Transformer + Semi-CRF)", "https://github.com/Yujia-Yan/Transkun"),
     ("Zapis klasyczny / Rubato", "MIDI2ScoreTransformer (RoFormer, ISMIR 2024)", "https://github.com/TimFelixBeyer/MIDI2ScoreTransformer"),
@@ -406,6 +412,25 @@ class NutyApp(ctk.CTk):
         ToolTip(self.pitch_lbl, pitch_tip)
         ToolTip(self.pitch_entry, pitch_tip)
 
+        # Row 3 (alternate): Guitar / Bass Tablature selector (shown only for Guitar or Bass)
+        self.tab_lbl = ctk.CTkLabel(cfg_frame, text="Zapis (TAB):")
+        self.tab_lbl.grid(row=3, column=0, padx=(12, 6), pady=6, sticky="w")
+        self.tab_mode_var = ctk.StringVar(value=TAB_MODE_OPTIONS[0][0])
+        self.tab_menu = ctk.CTkOptionMenu(
+            cfg_frame,
+            values=[lbl for lbl, _ in TAB_MODE_OPTIONS],
+            variable=self.tab_mode_var,
+        )
+        self.tab_menu.grid(row=3, column=1, columnspan=3, padx=(0, 12), pady=6, sticky="ew")
+        tab_tip = (
+            "Format zapisu dla gitary (6 strun E-A-D-G-B-E) lub basu (4 struny E-A-D-G):\n"
+            "• Nuty — klasyczna pięciolinia,\n"
+            "• Tylko tabulatura (TAB) — progi i struny dobrane ergonomicznie algorytmem Viterbiego,\n"
+            "• Nuty + tabulatura — pięciolinia na górze i zsynchronizowany TAB pod spodem."
+        )
+        ToolTip(self.tab_lbl, tab_tip)
+        ToolTip(self.tab_menu, tab_tip)
+
         # Row 4: Output Folder
         ctk.CTkLabel(cfg_frame, text="Folder zapisu:").grid(row=4, column=0, padx=(12, 6), pady=(6, 10), sticky="w")
         self.out_dir_var = ctk.StringVar(value=str(_default_output_dir()))
@@ -568,6 +593,12 @@ class NutyApp(ctk.CTk):
             self.sep_cb.configure(state="disabled")
         else:
             self.sep_cb.configure(state="normal")
+        if inst_code in ("guitar", "bass"):
+            self.tab_lbl.grid()
+            self.tab_menu.grid()
+        else:
+            self.tab_lbl.grid_remove()
+            self.tab_menu.grid_remove()
 
     def _on_rhythm_mode_change(self, choice: str) -> None:
         inst_code = dict(INSTRUMENT_OPTIONS).get(self.instrument_var.get(), "piano")
@@ -650,6 +681,7 @@ class NutyApp(ctk.CTk):
         split_code = dict(HAND_SPLIT_OPTIONS)[self.hand_split_var.get()]
         rhythm_code = dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get(), "pll")
         ts_code = dict(TIME_SIG_OPTIONS).get(self.ts_var.get(), "auto")
+        tab_code = dict(TAB_MODE_OPTIONS).get(self.tab_mode_var.get(), "notation")
 
         cfg = JobConfig(
             source=src,
@@ -664,6 +696,7 @@ class NutyApp(ctk.CTk):
             time_sig=ts_code,
             rhythm_mode=rhythm_code,
             trim_silence=self.trim_silence_var.get(),
+            tab_mode=tab_code,
             bpm=bpm_val,
             add_chords=self.chords_var.get(),
             keep_midi=self.keep_midi_var.get(),

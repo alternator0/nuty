@@ -831,6 +831,7 @@ def midi_to_musicxml(
     add_chords: bool = False,
     rhythm_mode: str = "pll",
     trim_silence: bool = True,
+    tab_mode: str = "notation",
     log: Callable[[str], None] = print,
 ) -> tuple[Path, str]:
     """Convert MIDI to clean MusicXML via MuseScore (primary), M2ST (rubato), or music21 (fallback)."""
@@ -877,13 +878,19 @@ def midi_to_musicxml(
         # If user disabled trim_silence, preserve the original leading silence offset
         lead_offset = 0.0 if trim_silence else min_start
 
+        def _scalar_time(t: float) -> float:
+            return pll_warp(t) + lead_offset
+
         def _transform_notes(note_list: list[pretty_midi.Note]) -> None:
             for n in note_list:
-                ns = pll_warp(n.start) + lead_offset
-                ne = max(ns + 0.04, pll_warp(n.end) + lead_offset)
+                ns = _scalar_time(n.start)
+                ne = max(ns + 0.04, _scalar_time(n.end))
                 n.start = ns
                 n.end = ne
     else:
+        def _scalar_time(t: float) -> float:
+            return max(0.0, t - shift)
+
         def _transform_notes(note_list: list[pretty_midi.Note]) -> None:
             if shift > 0.0:
                 for n in note_list:
@@ -957,6 +964,11 @@ def midi_to_musicxml(
                         bpm=detected_bpm,
                         add_chords=(add_chords and instrument_name != "drums"),
                     )
+                    if instrument_name in ("guitar", "bass") and tab_mode in ("tab", "both"):
+                        from app.core.tab_builder import apply_tablature_to_musicxml
+                        apply_tablature_to_musicxml(musicxml_path, instrument_name, tab_mode=tab_mode)
+                        tab_lbl = "TAB" if tab_mode == "tab" else "Nuty + TAB"
+                        split_info = f"{split_info} + {tab_lbl}" if split_info else tab_lbl
                     engine_note = f"{split_info} + MuseScore" if split_info else "MuseScore"
                     return musicxml_path, engine_note
             except Exception:
@@ -987,6 +999,9 @@ def midi_to_musicxml(
             bpm=detected_bpm,
             add_chords=(add_chords and instrument_name != "drums"),
         )
+        if instrument_name in ("guitar", "bass") and tab_mode in ("tab", "both"):
+            from app.core.tab_builder import apply_tablature_to_musicxml
+            apply_tablature_to_musicxml(musicxml_path, instrument_name, tab_mode=tab_mode)
     return musicxml_path, f"{split_info} + music21 (brak MuseScore)"
 
 
@@ -1034,19 +1049,25 @@ def build_full_score_musicxml(
             detected_bpm = pll_bpm
         lead_offset = 0.0 if trim_silence else min_start
 
+        def _scalar_full(t: float) -> float:
+            return pll_warp(t) + lead_offset
+
         def _transform(note_list: list[pretty_midi.Note]) -> list[pretty_midi.Note]:
             out = []
             for n in note_list:
-                ns = pll_warp(n.start) + lead_offset
-                ne = max(ns + 0.04, pll_warp(n.end) + lead_offset)
+                ns = _scalar_full(n.start)
+                ne = max(ns + 0.04, _scalar_full(n.end))
                 out.append(pretty_midi.Note(n.velocity, n.pitch, ns, ne))
             return out
     else:
+        def _scalar_full(t: float) -> float:
+            return max(0.0, t - shift)
+
         def _transform(note_list: list[pretty_midi.Note]) -> list[pretty_midi.Note]:
             out = []
             for n in note_list:
-                ns = max(0.0, n.start - shift)
-                ne = max(ns + 0.04, n.end - shift)
+                ns = _scalar_full(n.start)
+                ne = max(ns + 0.04, _scalar_full(n.end))
                 out.append(pretty_midi.Note(n.velocity, n.pitch, ns, ne))
             return out
 

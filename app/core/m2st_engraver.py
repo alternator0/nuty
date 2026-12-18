@@ -235,12 +235,25 @@ def engrave_piano_m2st(
     dev = "cuda" if (device == "cuda" or (device == "auto" and torch.cuda.is_available())) else "cpu"
     log(f"MIDI2ScoreTransformer (Klasyka / Rubato) na {dev.upper()}...")
 
-    # PyTorch 2.6+ defaults weights_only=True; Lightning ckpt stores MyModelConfig
+    # PyTorch 2.6+ defaults weights_only=True; Lightning ckpt stores MyModelConfig pickled under transformers 4.x
+    from config import MyModelConfig
     _orig_load = torch.load
+
+    def _refresh_config(obj):
+        if isinstance(obj, MyModelConfig):
+            raw = {k: v for k, v in obj.__dict__.items() if not k.startswith("_")}
+            return MyModelConfig(**raw)
+        return obj
 
     def _patched_load(*args, **kwargs):
         kwargs["weights_only"] = False
-        return _orig_load(*args, **kwargs)
+        ckpt = _orig_load(*args, **kwargs)
+        if isinstance(ckpt, dict) and isinstance(ckpt.get("hyper_parameters"), dict):
+            hp = ckpt["hyper_parameters"]
+            for key in ("enc_configuration", "dec_configuration"):
+                if key in hp:
+                    hp[key] = _refresh_config(hp[key])
+        return ckpt
 
     torch.load = _patched_load
     try:

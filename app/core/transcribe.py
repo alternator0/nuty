@@ -85,6 +85,7 @@ class JobConfig:
     time_sig: str = "auto"
     rhythm_mode: str = "pll"
     trim_silence: bool = True
+    tab_mode: str = "notation"
     bpm: Optional[float] = None
     add_chords: bool = False
     keep_midi: bool = True
@@ -494,6 +495,7 @@ def run_pipeline(
             add_chords=cfg.add_chords,
             rhythm_mode=cfg.rhythm_mode,
             trim_silence=cfg.trim_silence,
+            tab_mode=cfg.tab_mode,
             log=log,
         )
         if split_info:
