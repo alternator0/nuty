@@ -58,7 +58,14 @@ TAB_MODE_OPTIONS = [
     ("Nuty + tabulatura (TAB)", "both"),
 ]
 
+MUSCRIPTOR_SIZE_OPTIONS = [
+    ("Large (1.3B — najlepszy)", "large"),
+    ("Medium (300M — średni)", "medium"),
+    ("Small (100M — najszybszy)", "small"),
+]
+
 MODEL_CREDITS = [
+    ("Orkiestra / Wieloinstrumentalny", "MuScriptor (Kyutai & Mirelo AI, CC BY-NC 4.0) + MIT AST AudioSet", "https://github.com/muscriptor/muscriptor"),
     ("Pianino (Audio → MIDI)", "Transkun v2 (Transformer + Semi-CRF)", "https://github.com/Yujia-Yan/Transkun"),
     ("Zapis klasyczny / Rubato", "MIDI2ScoreTransformer (RoFormer, ISMIR 2024)", "https://github.com/TimFelixBeyer/MIDI2ScoreTransformer"),
     ("Wyrównanie rytmu (Zero-Drift)", "Tracker PLL (Phase-Locked Loop)", "https://github.com/alternator0/nuty"),
@@ -74,6 +81,142 @@ MODEL_CREDITS = [
     ("Skład nut (PDF / XML)", "MuseScore Studio + music21", "https://musescore.org/pl/download"),
     ("Pobieranie z YouTube", "yt-dlp", "https://github.com/yt-dlp/yt-dlp"),
 ]
+
+
+class HFTokenDialog(ctk.CTkToplevel):
+    """Modal dialog explaining why a free Hugging Face token is needed for MuScriptor and saving it encrypted."""
+
+    def __init__(self, master: ctk.CTk, current_size: str = "auto", on_saved=None) -> None:
+        super().__init__(master)
+        self.title("Konfiguracja MuScriptor (Token Hugging Face)")
+        self.geometry("610x490")
+        self.resizable(False, False)
+        self.transient(master)
+        self.grab_set()
+        self.on_saved = on_saved
+        self.saved_ok = False
+        self.selected_size = current_size
+
+        from app.core.muscriptor_engine import has_hf_token
+
+        pad = {"padx": 18, "pady": 6}
+        ctk.CTkLabel(
+            self,
+            text="Model MuScriptor AI — darmowy token Hugging Face",
+            font=ctk.CTkFont(size=16, weight="bold"),
+        ).pack(anchor="w", padx=18, pady=(16, 4))
+
+        explanation = (
+            "Dlaczego potrzebny jest token?\n"
+            "Model MuScriptor (Kyutai & Mirelo AI) jest darmowy do użytku niekomercyjnego (CC BY-NC 4.0),\n"
+            "ale autorzy wymagają jednorazowego zaakceptowania licencji na darmowym koncie Hugging Face.\n\n"
+            "Instrukcja krok po kroku (ok. 1 min):\n"
+            "1. Załóż darmowe konto na huggingface.co (lub zaloguj się).\n"
+            "2. Kliknij poniżej link do wybranego rozmiaru (Large / Medium / Small) i kliknij 'Agree and access repository'.\n"
+            "3. Kliknij 'Wygeneruj token HF' → 'Create new token' → wybierz typ 'Read' → skopiuj kod (hf_...).\n"
+            "4. Wklej token poniżej — zapisujemy go ZASZYFROWANY lokalnie na tym komputerze (Windows DPAPI /\n"
+            "   PBKDF2-SHA256 + HMAC-SHA256) i nie trzeba go wpisywać ponownie."
+        )
+        ctk.CTkLabel(self, text=explanation, justify="left", wraplength=570).pack(anchor="w", **pad)
+
+        links_row = ctk.CTkFrame(self, fg_color="transparent")
+        links_row.pack(fill="x", padx=18, pady=(4, 6))
+        for lbl, url in [
+            ("Licencja Large", "https://huggingface.co/MuScriptor/muscriptor-large"),
+            ("Licencja Medium", "https://huggingface.co/MuScriptor/muscriptor-medium"),
+            ("Licencja Small", "https://huggingface.co/MuScriptor/muscriptor-small"),
+            ("Wygeneruj token HF", "https://huggingface.co/settings/tokens"),
+        ]:
+            ctk.CTkButton(
+                links_row,
+                text=lbl,
+                width=128,
+                height=28,
+                fg_color="#2a4d69",
+                command=lambda u=url: webbrowser.open(u),
+            ).pack(side="left", padx=(0, 8))
+
+        size_row = ctk.CTkFrame(self, fg_color="transparent")
+        size_row.pack(fill="x", padx=18, pady=(6, 4))
+        ctk.CTkLabel(size_row, text="Rozmiar modelu MuScriptor:").pack(side="left", padx=(0, 10))
+        cur_lbl = next((l for l, c in MUSCRIPTOR_SIZE_OPTIONS if c == current_size), MUSCRIPTOR_SIZE_OPTIONS[0][0])
+        self.size_var = ctk.StringVar(value=cur_lbl)
+        ctk.CTkOptionMenu(
+            size_row,
+            variable=self.size_var,
+            values=[l for l, _ in MUSCRIPTOR_SIZE_OPTIONS],
+            width=260,
+        ).pack(side="left")
+
+        status_txt = (
+            "Status: Token Hugging Face jest już zapisany (zaszyfrowany lokalnie)."
+            if has_hf_token()
+            else "Status: Brak zapisanego tokena."
+        )
+        ctk.CTkLabel(
+            self,
+            text=status_txt,
+            text_color="#4caf50" if has_hf_token() else "#ffb74d",
+        ).pack(anchor="w", padx=18, pady=(6, 2))
+
+        self.token_var = ctk.StringVar()
+        self.token_entry = ctk.CTkEntry(
+            self,
+            textvariable=self.token_var,
+            placeholder_text="Wklej nowy token hf_... (zostaw puste, jeśli chcesz zachować obecny)",
+            show="*",
+            width=570,
+        )
+        self.token_entry.pack(padx=18, pady=(2, 10))
+
+        btns = ctk.CTkFrame(self, fg_color="transparent")
+        btns.pack(fill="x", padx=18, pady=(6, 14))
+        ctk.CTkButton(btns, text="Zapisz", width=130, command=self._save).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            btns,
+            text="Usuń zapisany token",
+            width=155,
+            fg_color="#6e2c2c",
+            hover_color="#8a3838",
+            command=self._delete_token,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btns, text="Anuluj", width=100, fg_color="gray35", command=self.destroy).pack(side="right")
+
+    def _save(self) -> None:
+        from app.core.muscriptor_engine import has_hf_token, save_hf_token
+
+        tok = self.token_var.get().strip()
+        self.selected_size = dict(MUSCRIPTOR_SIZE_OPTIONS).get(self.size_var.get(), "auto")
+        if tok:
+            if not tok.startswith("hf_"):
+                if not messagebox.askyesno(
+                    "Sprawdź token",
+                    "Tokeny Hugging Face zwykle zaczynają się od 'hf_'. Czy na pewno chcesz zapisać ten ciąg?",
+                    parent=self,
+                ):
+                    return
+            try:
+                save_hf_token(tok)
+            except Exception as exc:
+                messagebox.showerror("Błąd zapisu tokena", str(exc), parent=self)
+                return
+        elif not has_hf_token():
+            messagebox.showwarning("Brak tokena", "Wklej swój darmowy token Hugging Face (hf_...).", parent=self)
+            return
+
+        self.saved_ok = True
+        if self.on_saved:
+            self.on_saved(self.selected_size)
+        self.destroy()
+
+    def _delete_token(self) -> None:
+        from app.core.muscriptor_engine import clear_hf_token
+
+        clear_hf_token()
+        if self.on_saved:
+            self.on_saved(self.selected_size)
+        messagebox.showinfo("Usunięto", "Zapisany token Hugging Face został usunięty z tego komputera.", parent=self)
+        self.destroy()
 
 
 class ToolTip:
@@ -449,6 +592,15 @@ class NutyApp(ctk.CTk):
         self.separate_var = ctk.BooleanVar(value=False)
         self.restore_var = ctk.BooleanVar(value=False)
         self.chords_var = ctk.BooleanVar(value=False)
+        self.use_muscriptor_var = ctk.BooleanVar(value=False)
+        self._hw_info = self._detect_hardware_profile()
+        default_msize = (
+            "large" if (self._hw_info["has_cuda"] and self._hw_info["vram_gb"] >= 6.5)
+            else ("medium" if (self._hw_info["has_cuda"] and self._hw_info["vram_gb"] >= 3.5) else "small")
+        )
+        self.muscriptor_size = default_msize
+        default_msize_lbl = next((l for l, c in MUSCRIPTOR_SIZE_OPTIONS if c == default_msize), MUSCRIPTOR_SIZE_OPTIONS[0][0])
+        self.muscriptor_size_var = ctk.StringVar(value=default_msize_lbl)
         self.keep_midi_var = ctk.BooleanVar(value=True)
         self.keep_audio_var = ctk.BooleanVar(value=False)
         self.trim_silence_var = ctk.BooleanVar(value=True)
@@ -457,6 +609,7 @@ class NutyApp(ctk.CTk):
             opt_frame,
             text="Separacja instrumentu z pełnego miksu (BS-RoFormer)",
             variable=self.separate_var,
+            command=self._update_eta_label,
         )
         self.sep_cb.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="w")
         ToolTip(
@@ -470,6 +623,7 @@ class NutyApp(ctk.CTk):
             opt_frame,
             text="Renowacja starego nagrania (odszumianie + de-reverb + strój 440 Hz)",
             variable=self.restore_var,
+            command=self._update_eta_label,
         )
         rest_cb.grid(row=1, column=0, columnspan=2, padx=12, pady=4, sticky="w")
         ToolTip(
@@ -490,8 +644,50 @@ class NutyApp(ctk.CTk):
             "bezpośrednio nad górną pięciolinią w pliku MusicXML i PDF.",
         )
 
+        musc_row = ctk.CTkFrame(opt_frame, fg_color="transparent")
+        musc_row.grid(row=3, column=0, columnspan=2, padx=12, pady=4, sticky="ew")
+        self.muscriptor_cb = ctk.CTkCheckBox(
+            musc_row,
+            text="Użyj modelu MuScriptor AI (token HF)",
+            variable=self.use_muscriptor_var,
+            command=self._on_muscriptor_toggle,
+        )
+        self.muscriptor_cb.pack(side="left")
+        ToolTip(
+            self.muscriptor_cb,
+            "Używa modelu MuScriptor (Kyutai & Mirelo AI) + automatycznego wykrywania instrumentów (AST AudioSet).\n"
+            "Świetny do orkiestry, smyczków i złożonych miksów (wymaga jednorazowego darmowego tokena Hugging Face).\n"
+            "Działa dla każdego wybranego instrumentu oraz w trybie 'Wszystkie instrumenty'.",
+        )
+        self.hf_token_btn = ctk.CTkButton(
+            musc_row,
+            text="Token HF...",
+            width=100,
+            height=26,
+            fg_color="gray32",
+            command=self._open_hf_token_dialog,
+        )
+        self.hf_token_btn.pack(side="right", padx=(6, 0))
+        self.musc_size_menu = ctk.CTkOptionMenu(
+            musc_row,
+            variable=self.muscriptor_size_var,
+            values=[l for l, _ in MUSCRIPTOR_SIZE_OPTIONS],
+            width=195,
+            height=26,
+            command=self._on_muscriptor_size_change,
+        )
+        self.musc_size_menu.pack(side="right", padx=(8, 0))
+        ToolTip(
+            self.musc_size_menu,
+            "Rozmiar modelu MuScriptor dostępny na każdym sprzęcie:\n"
+            "• Large (1.3B) — najlepsza jakość (ok. 2.6 GB VRAM w fp16, wolniejszy na CPU)\n"
+            "• Medium (300M) — zbalansowany\n"
+            "• Small (100M) — najszybszy (polecany na słabsze GPU / CPU)",
+        )
+        self._refresh_hf_btn()
+
         midi_cb = ctk.CTkCheckBox(opt_frame, text="Zachowaj plik MIDI (.mid)", variable=self.keep_midi_var)
-        midi_cb.grid(row=3, column=0, padx=12, pady=4, sticky="w")
+        midi_cb.grid(row=4, column=0, padx=12, pady=4, sticky="w")
         ToolTip(midi_cb, "Zapisuje również surowy plik .mid w folderze wynikowym utworu.")
 
         audio_cb = ctk.CTkCheckBox(
@@ -499,7 +695,7 @@ class NutyApp(ctk.CTk):
             text="Zachowaj audio przed i po izolacji (.wav)",
             variable=self.keep_audio_var,
         )
-        audio_cb.grid(row=3, column=1, padx=12, pady=4, sticky="w")
+        audio_cb.grid(row=4, column=1, padx=12, pady=4, sticky="w")
         ToolTip(
             audio_cb,
             "Zapisuje dwa pliki .wav w folderze utworu: nagranie przed izolacją oraz wyodrębnioną ścieżkę instrumentu.",
@@ -510,7 +706,7 @@ class NutyApp(ctk.CTk):
             text="Obetnij ciszę na początku (czysty start od taktu 1)",
             variable=self.trim_silence_var,
         )
-        trim_cb.grid(row=4, column=0, columnspan=2, padx=12, pady=(4, 10), sticky="w")
+        trim_cb.grid(row=5, column=0, columnspan=2, padx=12, pady=(4, 10), sticky="w")
         ToolTip(
             trim_cb,
             "Usuwa początkową ciszę w nagraniu/MIDI, dzięki czemu pierwsza nuta zaczyna się równo w takcie 1\n"
@@ -570,8 +766,18 @@ class NutyApp(ctk.CTk):
         self.open_xml_btn = ctk.CTkButton(btn_frame, text="MuseScore", height=42, width=100, state="disabled", command=self._open_xml)
         self.open_xml_btn.grid(row=0, column=4, padx=(4, 0))
 
+        self.eta_label = ctk.CTkLabel(
+            btn_frame,
+            text="",
+            font=ctk.CTkFont(size=12),
+            text_color="gray75",
+            anchor="w",
+        )
+        self.eta_label.grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+
         self._on_instrument_change(self.instrument_var.get())
         self._on_hand_split_change(self.hand_split_var.get())
+        self._update_eta_label()
 
     def _on_instrument_change(self, choice: str) -> None:
         inst_code = dict(INSTRUMENT_OPTIONS).get(choice, "piano")
@@ -599,6 +805,7 @@ class NutyApp(ctk.CTk):
         else:
             self.tab_lbl.grid_remove()
             self.tab_menu.grid_remove()
+        self._update_eta_label()
 
     def _on_rhythm_mode_change(self, choice: str) -> None:
         inst_code = dict(INSTRUMENT_OPTIONS).get(self.instrument_var.get(), "piano")
@@ -662,6 +869,138 @@ class NutyApp(ctk.CTk):
         self.cancel_btn.configure(state="disabled", text="Anuluj")
         self.cancel_event = None
 
+    def _detect_hardware_profile(self) -> dict:
+        info = {"has_cuda": False, "gpu_name": "", "vram_gb": 0.0, "cpu_cores": os.cpu_count() or 4}
+        try:
+            import torch
+            if torch.cuda.is_available():
+                props = torch.cuda.get_device_properties(0)
+                info["has_cuda"] = True
+                info["gpu_name"] = props.name
+                info["vram_gb"] = props.total_memory / (1024 ** 3)
+        except Exception:
+            pass
+        return info
+
+    def _on_muscriptor_size_change(self, choice: str) -> None:
+        self.muscriptor_size = dict(MUSCRIPTOR_SIZE_OPTIONS).get(choice, "large")
+        self._refresh_hf_btn()
+        self._update_eta_label()
+
+    def _update_eta_label(self) -> None:
+        if not hasattr(self, "eta_label"):
+            return
+        hw = self._hw_info
+        has_gpu = hw["has_cuda"]
+        vram = hw["vram_gb"]
+        cores = max(1, hw["cpu_cores"])
+        inst_code = dict(INSTRUMENT_OPTIONS).get(self.instrument_var.get(), "piano")
+        use_sep = self.separate_var.get() or inst_code == "all"
+        use_rest = self.restore_var.get()
+        use_musc = self.use_muscriptor_var.get()
+        msize = self.muscriptor_size
+
+        # Base estimate in seconds for a typical 3-4 minute track
+        cpu_scale = max(0.6, 8.0 / cores)
+        low_s = 0.0
+        high_s = 0.0
+
+        if use_rest:
+            low_s += 40 if has_gpu else 260 * cpu_scale
+            high_s += 70 if has_gpu else 420 * cpu_scale
+
+        if use_musc:
+            # MuScriptor (Small / Medium / Large) + optional 2-pass piano separation
+            if inst_code == "all":
+                low_s += 25 if has_gpu else 160 * cpu_scale
+                high_s += 75 if has_gpu else 320 * cpu_scale
+            if msize == "large":
+                if has_gpu and vram >= 6.0:
+                    low_s += 70 if inst_code != "all" else 110
+                    high_s += 130 if inst_code != "all" else 220
+                else:
+                    low_s += 900 * cpu_scale
+                    high_s += 1800 * cpu_scale
+            elif msize == "medium":
+                if has_gpu:
+                    low_s += 35 if inst_code != "all" else 55
+                    high_s += 65 if inst_code != "all" else 110
+                else:
+                    low_s += 300 * cpu_scale
+                    high_s += 600 * cpu_scale
+            else:  # small
+                if has_gpu:
+                    low_s += 15 if inst_code != "all" else 25
+                    high_s += 30 if inst_code != "all" else 55
+                else:
+                    low_s += 90 * cpu_scale
+                    high_s += 180 * cpu_scale
+        else:
+            if use_sep:
+                low_s += 25 if has_gpu else 160 * cpu_scale
+                high_s += 55 if has_gpu else 300 * cpu_scale
+            if inst_code == "all":
+                low_s += 30 if has_gpu else 150 * cpu_scale
+                high_s += 60 if has_gpu else 280 * cpu_scale
+            else:
+                low_s += 10 if has_gpu else 45 * cpu_scale
+                high_s += 25 if has_gpu else 100 * cpu_scale
+
+        def _fmt(sec: float) -> str:
+            if sec < 60:
+                return f"{int(round(sec))} s"
+            mins = sec / 60.0
+            if mins < 10:
+                return f"{mins:.1f} min".replace(".0 ", " ")
+            return f"{int(round(mins))} min"
+
+        hw_str = f"{hw['gpu_name']} ({vram:.0f} GB VRAM)" if has_gpu else f"CPU ({cores} wątków)"
+        warn = ""
+        color = "gray75"
+        if high_s >= 600:
+            warn = "  ⚠ długi czas na tym sprzęcie"
+            color = "#ffb74d"
+        self.eta_label.configure(
+            text=f"Szacowany czas (~3–4 min utworu): ~{_fmt(low_s)} – {_fmt(high_s)}  •  {hw_str}{warn}",
+            text_color=color,
+        )
+
+    def _refresh_hf_btn(self) -> None:
+        try:
+            from app.core.muscriptor_engine import has_hf_token
+            ok = has_hf_token()
+        except Exception:
+            ok = False
+        if ok:
+            self.hf_token_btn.configure(text="Token HF ✓", fg_color="#2e6b3e")
+        else:
+            self.hf_token_btn.configure(text="Token HF...", fg_color="gray32")
+
+    def _open_hf_token_dialog(self) -> bool:
+        def _on_saved(sz: str) -> None:
+            self.muscriptor_size = sz
+            lbl = next((l for l, c in MUSCRIPTOR_SIZE_OPTIONS if c == sz), MUSCRIPTOR_SIZE_OPTIONS[0][0])
+            self.muscriptor_size_var.set(lbl)
+            self._refresh_hf_btn()
+            self._update_eta_label()
+
+        dlg = HFTokenDialog(self, current_size=self.muscriptor_size, on_saved=_on_saved)
+        self.wait_window(dlg)
+        self._refresh_hf_btn()
+        self._update_eta_label()
+        return dlg.saved_ok
+
+    def _on_muscriptor_toggle(self) -> None:
+        if not self.use_muscriptor_var.get():
+            self._update_eta_label()
+            return
+        from app.core.muscriptor_engine import has_hf_token
+        if not has_hf_token():
+            ok = self._open_hf_token_dialog()
+            if not ok and not has_hf_token():
+                self.use_muscriptor_var.set(False)
+        self._update_eta_label()
+
     def _start_job(self) -> None:
         src = self.source_var.get().strip()
         if not src:
@@ -683,6 +1022,15 @@ class NutyApp(ctk.CTk):
         ts_code = dict(TIME_SIG_OPTIONS).get(self.ts_var.get(), "auto")
         tab_code = dict(TAB_MODE_OPTIONS).get(self.tab_mode_var.get(), "notation")
 
+        use_muscriptor = self.use_muscriptor_var.get()
+        if use_muscriptor:
+            from app.core.muscriptor_engine import has_hf_token
+            if not has_hf_token():
+                ok = self._open_hf_token_dialog()
+                if not ok and not has_hf_token():
+                    self.use_muscriptor_var.set(False)
+                    return
+
         cfg = JobConfig(
             source=src,
             output_base_dir=Path(self.out_dir_var.get().strip() or str(_default_output_dir())),
@@ -699,6 +1047,8 @@ class NutyApp(ctk.CTk):
             tab_mode=tab_code,
             bpm=bpm_val,
             add_chords=self.chords_var.get(),
+            use_muscriptor=use_muscriptor,
+            muscriptor_size=self.muscriptor_size,
             keep_midi=self.keep_midi_var.get(),
             keep_audio=self.keep_audio_var.get(),
         )

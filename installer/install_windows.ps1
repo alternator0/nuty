@@ -8,6 +8,33 @@ $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
+# Disable Windows Console QuickEdit Mode so accidental clicks inside the PowerShell window
+# never freeze the installer waiting for Enter.
+try {
+    Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class ConsoleQuickEdit {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern IntPtr GetStdHandle(int nStdHandle);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool GetConsoleMode(IntPtr hConsoleHandle, out uint lpMode);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetConsoleMode(IntPtr hConsoleHandle, uint dwMode);
+    public static void Disable() {
+        IntPtr h = GetStdHandle(-10);
+        uint mode;
+        if (GetConsoleMode(h, out mode)) {
+            mode &= ~0x0040u; // ENABLE_QUICK_EDIT_MODE
+            mode |= 0x0080u;  // ENABLE_EXTENDED_FLAGS
+            SetConsoleMode(h, mode);
+        }
+    }
+}
+"@ -ErrorAction SilentlyContinue
+    [ConsoleQuickEdit]::Disable()
+} catch {}
+
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
     $SourceDir = Split-Path -Parent $PSScriptRoot
 }
@@ -135,13 +162,13 @@ if ($cudaTag) {
 }
 
 & $uvExe pip install --no-cache --no-upgrade --python $venvPython `
-    "setuptools<81" customtkinter windnd audio-separator torchfcpe torchlibrosa onnxruntime moduleconf soxr scipy matplotlib tqdm music21 pretty-midi mido librosa soundfile pydub resampy mir-eval rich yt-dlp huggingface-hub transformers pytorch-lightning pandas
+    "setuptools<81" customtkinter windnd audio-separator torchfcpe torchlibrosa onnxruntime moduleconf soxr scipy matplotlib tqdm music21 pretty-midi mido librosa soundfile pydub resampy mir-eval rich yt-dlp huggingface-hub transformers pytorch-lightning pandas einops safetensors httpx rotary-embedding-torch
 
 # Install transkun, basic-pitch, piano-hand-assignment, and guitar GAPS with --no-deps so
 # optional training-only C/C++ packages like 'ncls' (no Windows/Linux wheels)
 # are never compiled on machines without a C++ compiler.
 & $uvExe pip install --no-cache --no-deps --python $venvPython `
-    "transkun>=2.0.1" basic-pitch `
+    "transkun>=2.0.1" basic-pitch muscriptor beat-this `
     "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip" `
     "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip" `
     "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip" `
@@ -236,9 +263,10 @@ $sc3.WorkingDirectory = $InstallDir
 if (Test-Path $iconPath) { $sc3.IconLocation = "$iconPath,0" }
 $sc3.Save()
 
-# Re-apply Modify permissions so newly created .venv & models are writable by standard users
+# Permissions are already inherited from InstallDir ((OI)(CI)M set at the start);
+# avoid recursive icacls /T over thousands of .venv files which looked like a hang.
 try {
-    & icacls.exe "$InstallDir" /grant "*S-1-5-32-545:(OI)(CI)M" /T /Q 2>$null | Out-Null
+    & icacls.exe "$InstallDir" /grant "*S-1-5-32-545:(OI)(CI)M" /Q 2>$null | Out-Null
 } catch {}
 
 # Register in Windows Apps & Features

@@ -1,6 +1,6 @@
 [project]
 name = "nuty-desktop"
-version = "1.4.0"
+version = "1.5.0"
 description = "Lokalna aplikacja AI zamieniająca muzykę (MP3/WAV/MIDI/YouTube) na nuty PDF + MusicXML"
 requires-python = ">=3.11,<3.12"
 dependencies = [
@@ -29,5 +29,9 @@ dependencies = [
     "transformers>=4.44.0",
     "pytorch-lightning>=2.0.0",
     "pandas>=2.0.0",
+    "einops>=0.4",
+    "safetensors>=0.4",
+    "httpx>=0.27.0",
+    "rotary-embedding-torch>=0.6.0",
     "setuptools<81",
 ]

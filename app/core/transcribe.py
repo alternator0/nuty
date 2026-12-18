@@ -88,6 +88,8 @@ class JobConfig:
     tab_mode: str = "notation"
     bpm: Optional[float] = None
     add_chords: bool = False
+    use_muscriptor: bool = False
+    muscriptor_size: str = "auto"
     keep_midi: bool = True
     keep_audio: bool = False
     device: str = "auto"
@@ -340,6 +342,104 @@ def run_pipeline(
             if cfg.instrument == "all":
                 _check_cancel(cancel_event)
                 progress(0.32)
+                if cfg.use_muscriptor:
+                    import numpy as np
+                    import soundfile as sf
+                    from app.core.muscriptor_engine import transcribe_all_muscriptor
+                    from app.core.sheet_builder import find_musescore, _postprocess_musicxml
+
+                    def _sep_piano(in_wav: Path) -> tuple[Path, Path]:
+                        smap = _run_separation_all_stems(in_wav, tmp_dir / "sep_piano_musc")
+                        p_w = smap["piano"]
+                        acc = None
+                        sr_s = 44100
+                        for k_s, p_s in smap.items():
+                            if k_s == "piano" or not p_s.exists():
+                                continue
+                            d_s, sr_s = sf.read(str(p_s), always_2d=True)
+                            if acc is None:
+                                acc = d_s.astype(np.float64)
+                            else:
+                                ml = min(len(acc), len(d_s))
+                                acc = acc[:ml] + d_s[:ml].astype(np.float64)
+                        no_p = tmp_dir / "no_piano.wav"
+                        if acc is not None:
+                            pk = float(np.max(np.abs(acc)))
+                            if pk > 0.98:
+                                acc = acc * (0.98 / pk)
+                            sf.write(str(no_p), acc.astype(np.float32), sr_s)
+                        return p_w, no_p
+
+                    if cfg.keep_audio:
+                        b_out = output_dir / f"{base_name}_przed_izolacja.wav"
+                        shutil.copy2(pre_sep_wav, b_out)
+                        saved_audios.append(b_out)
+
+                    tmp_full_mid = tmp_dir / "muscriptor_all.mid"
+                    stems_dir = (output_dir / "stems_midi") if cfg.keep_midi else None
+                    _, summary = transcribe_all_muscriptor(
+                        orig_wav=pre_sep_wav,
+                        midi_out=tmp_full_mid,
+                        stems_out_dir=stems_dir,
+                        separate_piano_fn=_sep_piano,
+                        device=device,
+                        model_size=cfg.muscriptor_size,
+                        log=log,
+                    )
+                    if cfg.keep_midi and tmp_full_mid.exists():
+                        shutil.copy2(tmp_full_mid, midi_out)
+                        saved_midi = midi_out
+
+                    _check_cancel(cancel_event)
+                    progress(0.84)
+                    inst_summary_str = ", ".join(f"{k} ({v})" for k, v in summary.items())
+                    log(f"MuScriptor rozpisał: {inst_summary_str}")
+                    ms = find_musescore()
+                    if ms:
+                        import subprocess as _sp
+                        env = os.environ.copy()
+                        if sys.platform != "win32":
+                            env["QT_QPA_PLATFORM"] = "offscreen"
+                        _sp.run(
+                            [ms, "-o", str(musicxml_out), str(tmp_full_mid)],
+                            check=True,
+                            stdout=_sp.DEVNULL,
+                            stderr=_sp.DEVNULL,
+                            env=env,
+                        )
+                        if musicxml_out.exists():
+                            _postprocess_musicxml(
+                                musicxml_out,
+                                title=cfg.title.strip(),
+                                composer=cfg.composer.strip(),
+                                is_piano=False,
+                                bpm=cfg.bpm or 120.0,
+                                add_chords=cfg.add_chords,
+                            )
+                    else:
+                        import music21
+                        sc = music21.converter.parse(str(tmp_full_mid))
+                        sc.write("musicxml", fp=str(musicxml_out))
+
+                    _check_cancel(cancel_event)
+                    progress(0.92)
+                    log("Renderowanie wspólnej partytury PDF...")
+                    pdf_ok, pdf_msg = render_pdf(musicxml_out, pdf_out)
+                    if pdf_ok:
+                        log(f"Zapisano PDF: {pdf_out.name} ({pdf_msg})")
+                    else:
+                        log(f"Uwaga PDF: {pdf_msg}")
+                    progress(1.0)
+                    return JobResult(
+                        output_dir=output_dir,
+                        musicxml_path=musicxml_out,
+                        pdf_path=pdf_out if pdf_ok else None,
+                        pdf_message=pdf_msg,
+                        midi_path=saved_midi,
+                        saved_audios=saved_audios,
+                        split_info=f"MuScriptor ({cfg.muscriptor_size}) + AST AudioSet",
+                    )
+
                 log("Tryb WSZYSTKIE INSTRUMENTY: separacja 6-stemowa (BS-RoFormer-SW)...")
                 stems_map = _run_separation_all_stems(pre_sep_wav, tmp_dir / "sep_all")
                 if cfg.keep_audio:
@@ -471,7 +571,18 @@ def run_pipeline(
             _check_cancel(cancel_event)
             progress(0.55)
             tmp_midi = tmp_dir / "transcribed.mid"
-            _transcribe_single_instrument(cfg.instrument, target_wav, tmp_midi, device, log, cancel_event)
+            if cfg.use_muscriptor:
+                from app.core.muscriptor_engine import transcribe_single_muscriptor
+                transcribe_single_muscriptor(
+                    target_wav,
+                    tmp_midi,
+                    cfg.instrument,
+                    device=device,
+                    model_size=cfg.muscriptor_size,
+                    log=log,
+                )
+            else:
+                _transcribe_single_instrument(cfg.instrument, target_wav, tmp_midi, device, log, cancel_event)
 
             if cfg.keep_midi:
                 shutil.copy2(tmp_midi, midi_out)

@@ -94,11 +94,11 @@ install_env() {
         "setuptools<81" customtkinter audio-separator torchfcpe torchlibrosa onnxruntime \
         moduleconf soxr scipy matplotlib tqdm music21 pretty-midi mido \
         librosa soundfile pydub resampy mir-eval rich yt-dlp \
-        huggingface-hub transformers pytorch-lightning pandas
+        huggingface-hub transformers pytorch-lightning pandas einops safetensors httpx rotary-embedding-torch
 
     # Instalacja z --no-deps pomija zbędne pakiety treningowe wymagające kompilacji C++ (np. ncls)
     "${UV_BIN}" pip install --no-cache --no-deps --python "${VENV_PYTHON}" \
-        "transkun>=2.0.1" basic-pitch \
+        "transkun>=2.0.1" basic-pitch muscriptor beat-this \
         "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip" \
         "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip" \
         "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip" \

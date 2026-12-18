@@ -7,7 +7,7 @@ Lokalna aplikacja zamieniająca nagrania audio (`MP3`, `WAV`, `FLAC`, `OGG`, `M4
 
 ## Funkcje
 
-- **Instrumenty:** pianino, wokal, gitara, bas, skrzypce, dęte/saksofon, perkusja oraz tryb **Wszystkie instrumenty** (pełna partytura).
+- **Instrumenty:** pianino, wokal, gitara, bas, skrzypce, dęte/saksofon, perkusja oraz tryb **Wszystkie instrumenty** (pełna partytura, także z opcjonalnym silnikiem **MuScriptor AI** do orkiestry).
 - **Tabulatury (TAB):** dla gitary i basu (nuty, samo TAB lub nuty + TAB).
 - **Pianino:** podział na prawą i lewą rękę (AI, Viterbi lub stały próg) oraz tryb klasyczny / rubato.
 - **Separacja i renowacja:** wycinanie instrumentu z pełnego miksu, odszumianie, usuwanie pogłosu i korekta stroju do 440 Hz.
@@ -30,6 +30,7 @@ cd nuty
 
 ## Wykorzystane modele
 
+- **Orkiestra / Wieloinstrumentalny (opcjonalnie):** [MuScriptor](https://github.com/muscriptor/muscriptor) *(licencja modelu: CC BY-NC 4.0, wymaga darmowego tokena Hugging Face)* + MIT AST AudioSet
 - **Pianino:** [Transkun v2](https://github.com/Yujia-Yan/Transkun), [MIDI2ScoreTransformer](https://github.com/TimFelixBeyer/MIDI2ScoreTransformer), [Piano Hand Assignment](https://github.com/haveyouwantto/piano-hand-assignment)
 - **Wokal i skrzypce:** [SOME](https://github.com/openvpi/SOME), [TorchFCPE](https://github.com/CNChTu/FCPE)
 - **Gitara, bas, dęte:** [hf_midi_transcription](https://github.com/xavriley/hf_midi_transcription) (GAPS, FiloBass, FiloSax), Basic Pitch

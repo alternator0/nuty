@@ -130,7 +130,7 @@ def apply_update(update_info: dict, log: Callable[[str], None] = print) -> None:
                 subprocess.run(
                     [
                         uv_cmd, "pip", "install", "--no-cache", "--no-deps", "--python", sys.executable,
-                        "transkun>=2.0.1", "basic-pitch",
+                        "transkun>=2.0.1", "basic-pitch", "muscriptor", "beat-this",
                         "https://github.com/haveyouwantto/piano-hand-assignment/archive/refs/heads/main.zip",
                         "https://github.com/xavriley/piano_transcription_inference/archive/refs/heads/master.zip",
                         "https://github.com/xavriley/hf_midi_transcription/archive/refs/heads/main.zip",
