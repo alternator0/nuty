@@ -1,6 +1,6 @@
 # Nuty
 
-Lokalna aplikacja zamieniająca nagrania audio (`MP3`, `WAV`, `FLAC`, `OGG`, `M4A`), pliki `MIDI` oraz linki **YouTube** na nuty w formacie **PDF** i **MusicXML**. Wszystko działa lokalnie (NVIDIA CUDA lub CPU).
+Lokalna aplikacja zamieniająca nagrania audio (`MP3`, `WAV`, `FLAC`, `OGG`, `M4A`), pliki `MIDI` oraz linki **YouTube** na nuty w formacie **PDF**, **MusicXML** i **MuseScore (`.mscz`)**. Wszystko działa lokalnie (NVIDIA CUDA lub CPU).
 
 > [!IMPORTANT]
 > Do generowania plików **PDF** i edycji nut wymagany jest darmowy program **[MuseScore Studio](https://musescore.org/pl/download)**.

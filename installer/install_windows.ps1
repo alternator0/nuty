@@ -278,7 +278,7 @@ try {
     New-Item -Path $regPath -Force | Out-Null
 }
 Set-ItemProperty -Path $regPath -Name "DisplayName" -Value "Nuty"
-Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.5.0"
+Set-ItemProperty -Path $regPath -Name "DisplayVersion" -Value "1.8.0"
 Set-ItemProperty -Path $regPath -Name "Publisher" -Value "Konrad Fraczek"
 Set-ItemProperty -Path $regPath -Name "InstallLocation" -Value $InstallDir
 if (Test-Path $iconPath) { Set-ItemProperty -Path $regPath -Name "DisplayIcon" -Value $iconPath }

@@ -379,14 +379,19 @@ def _merge_two_parts_into_piano(root: ET.Element) -> None:
 
 
 def _add_chord_symbols(root: ET.Element) -> None:
+    """Detect measure chords with metric weighting, passing-tone filtering, and slash-bass inversions (e.g. C/E, D/F#)."""
     first_part = root.find("part")
     if first_part is None:
         return
 
     cur_fifths = 0
-    prev_chord: Optional[tuple[int, str]] = None
+    divisions = 1
+    prev_chord: Optional[tuple[int, str, Optional[int]]] = None
 
     for measure in first_part.findall("measure"):
+        div_txt = measure.findtext("attributes/divisions")
+        if div_txt and div_txt.strip().isdigit():
+            divisions = max(1, int(div_txt.strip()))
         fifths_txt = measure.findtext("attributes/key/fifths")
         if fifths_txt is not None:
             try:
@@ -395,53 +400,96 @@ def _add_chord_symbols(root: ET.Element) -> None:
                 pass
 
         pc_weights: dict[int, float] = {}
-        bass_pcs: dict[int, float] = {}
-        for note_el in measure.findall("note"):
-            if note_el.find("rest") is not None or note_el.find("grace") is not None:
+        bass_pitch_weights: dict[int, float] = {}  # midi_pitch -> weight
+        pos = 0
+        for ch in list(measure):
+            if ch.tag == "backup":
+                d = ch.findtext("duration")
+                if d and d.strip().isdigit():
+                    pos = max(0, pos - int(d.strip()))
                 continue
-            pitch_el = note_el.find("pitch")
-            if pitch_el is None:
+            if ch.tag == "forward":
+                d = ch.findtext("duration")
+                if d and d.strip().isdigit():
+                    pos += int(d.strip())
                 continue
-            step = pitch_el.findtext("step", "")
-            if step not in _STEP_TO_PC:
+            if ch.tag != "note":
                 continue
-            alter = int(pitch_el.findtext("alter", "0") or "0")
-            pc = (_STEP_TO_PC[step] + alter) % 12
-            dur_txt = note_el.findtext("duration", "1")
-            dur = float(dur_txt) if dur_txt and dur_txt.isdigit() else 1.0
-            staff = note_el.findtext("staff", "1")
-            pc_weights[pc] = pc_weights.get(pc, 0.0) + dur * (1.25 if staff == "2" else 1.0)
-            if staff == "2":
-                bass_pcs[pc] = bass_pcs.get(pc, 0.0) + dur
+            is_chord = ch.find("chord") is not None
+            is_grace = ch.find("grace") is not None
+            dur_txt = ch.findtext("duration", "1")
+            dur = int(dur_txt) if (dur_txt and dur_txt.strip().isdigit()) else 1
+            if not is_grace and ch.find("rest") is None:
+                pitch_el = ch.find("pitch")
+                if pitch_el is not None:
+                    step = pitch_el.findtext("step", "")
+                    if step in _STEP_TO_PC:
+                        alter = int(pitch_el.findtext("alter", "0") or "0")
+                        oct_t = pitch_el.findtext("octave", "4")
+                        oct_v = int(oct_t) if (oct_t and oct_t.strip().lstrip("-").isdigit()) else 4
+                        midi_p = (oct_v + 1) * 12 + _STEP_TO_PC[step] + alter
+                        pc = midi_p % 12
+                        dur_q = dur / float(divisions)
+                        # Filter ultra-short passing tones on weak subdivisions
+                        beat_pos = pos / float(divisions)
+                        on_beat1 = abs(beat_pos) < 0.05
+                        on_strong = abs(beat_pos - round(beat_pos)) < 0.05
+                        if dur_q >= 0.24 or on_strong:
+                            metric_w = 2.0 if on_beat1 else (1.35 if on_strong else 0.70)
+                            staff = ch.findtext("staff", "1")
+                            staff_w = 1.35 if staff == "2" else 1.0
+                            w = dur_q * metric_w * staff_w
+                            pc_weights[pc] = pc_weights.get(pc, 0.0) + w
+                            bass_pitch_weights[midi_p] = bass_pitch_weights.get(midi_p, 0.0) + dur_q * metric_w
+            if not is_chord and not is_grace:
+                pos += dur
 
         if len(pc_weights) < 2:
             continue
         total_w = sum(pc_weights.values())
         if total_w <= 0:
             continue
-        dominant_bass = max(bass_pcs, key=bass_pcs.get) if bass_pcs else None
+
+        # Identify true lowest bass pitch class (lowest octave band of sounding notes in this bar)
+        dominant_bass: Optional[int] = None
+        bass_share = 0.0
+        if bass_pitch_weights:
+            min_p = min(bass_pitch_weights.keys())
+            low_band = {p: w for p, w in bass_pitch_weights.items() if p <= min_p + 12}
+            low_pc_w: dict[int, float] = {}
+            for p, w in low_band.items():
+                low_pc_w[p % 12] = low_pc_w.get(p % 12, 0.0) + w
+            low_tot = sum(low_pc_w.values())
+            if low_tot > 0:
+                dominant_bass = max(low_pc_w, key=low_pc_w.get)
+                bass_share = low_pc_w[dominant_bass] / low_tot
 
         best_score = -1e9
-        best_match: Optional[tuple[int, str, str]] = None
+        best_match: Optional[tuple[int, str, str, set[int]]] = None
         for root_pc in range(12):
             for kind_name, disp_text, intervals, penalty in _CHORD_TEMPLATES:
                 chord_pcs = {(root_pc + iv) % 12 for iv in intervals}
                 in_w = sum(w for pc, w in pc_weights.items() if pc in chord_pcs)
                 out_w = total_w - in_w
                 coverage = sum(1 for cp in chord_pcs if cp in pc_weights) / len(chord_pcs)
-                bass_bonus = 0.18 if dominant_bass == root_pc else 0.0
-                root_bonus = 0.08 if root_pc in pc_weights else -0.25
+                bass_bonus = 0.22 if dominant_bass == root_pc else (0.06 if (dominant_bass in chord_pcs) else 0.0)
+                root_bonus = 0.10 if root_pc in pc_weights else -0.25
                 score = (in_w / total_w) - 0.65 * (out_w / total_w) + 0.35 * coverage + bass_bonus + root_bonus - penalty
                 if score > best_score:
                     best_score = score
-                    best_match = (root_pc, kind_name, disp_text)
+                    best_match = (root_pc, kind_name, disp_text, chord_pcs)
 
         if best_match is None or best_score < 0.45:
             continue
-        root_pc, kind_name, disp_text = best_match
-        if (root_pc, kind_name) == prev_chord:
+        root_pc, kind_name, disp_text, chord_pcs = best_match
+        slash_bass = (
+            dominant_bass
+            if (dominant_bass is not None and dominant_bass != root_pc and dominant_bass in chord_pcs and bass_share >= 0.42)
+            else None
+        )
+        if (root_pc, kind_name, slash_bass) == prev_chord:
             continue
-        prev_chord = (root_pc, kind_name)
+        prev_chord = (root_pc, kind_name, slash_bass)
 
         table = _PC_FLATS if cur_fifths < 0 else _PC_SHARPS
         root_step, root_alter = table[root_pc]
@@ -452,6 +500,12 @@ def _add_chord_symbols(root: ET.Element) -> None:
         if root_alter != 0:
             ET.SubElement(r_el, "root-alter").text = str(root_alter)
         ET.SubElement(harmony, "kind", {"text": disp_text}).text = kind_name
+        if slash_bass is not None:
+            b_step, b_alt = table[slash_bass]
+            b_el = ET.SubElement(harmony, "bass")
+            ET.SubElement(b_el, "bass-step").text = b_step
+            if b_alt != 0:
+                ET.SubElement(b_el, "bass-alter").text = str(b_alt)
 
         children = list(measure)
         ins_idx = next((idx for idx, ch in enumerate(children) if ch.tag == "note"), len(children))
@@ -465,6 +519,7 @@ def _postprocess_musicxml(
     is_piano: bool,
     bpm: Optional[float] = None,
     add_chords: bool = False,
+    part_names: Optional[list[str]] = None,
 ) -> None:
     tree = ET.parse(xml_path)
     root = tree.getroot()
@@ -521,13 +576,21 @@ def _postprocess_musicxml(
     if part_list is not None:
         score_parts = part_list.findall("score-part")
         is_multi = (len(score_parts) > 1) and not is_piano
-        for sp in score_parts:
+        for sp_idx, sp in enumerate(score_parts):
             if not is_multi:
                 for tag in ("part-name", "part-abbreviation"):
                     el = sp.find(tag)
                     if el is not None:
                         el.text = ""
                         el.set("print-object", "no")
+            elif part_names and sp_idx < len(part_names):
+                clean_nm = part_names[sp_idx]
+                pn = sp.find("part-name")
+                if pn is not None:
+                    pn.text = clean_nm
+                pa = sp.find("part-abbreviation")
+                if pa is not None:
+                    pa.text = (clean_nm[:4].rstrip() + ".") if len(clean_nm) > 5 else clean_nm
             if is_piano:
                 for mp in sp.findall(".//midi-program"):
                     mp.text = "1"
@@ -543,6 +606,15 @@ def _postprocess_musicxml(
                 del pr.attrib[attr]
 
     if bpm and bpm > 0:
+        # Strip redundant micro-tempo metronome jitter imported from rubato/BeatGrid MIDIs (measures 2+)
+        for part_el in root.findall("part"):
+            for m_idx, meas in enumerate(part_el.findall("measure")):
+                if m_idx == 0:
+                    continue
+                for d_el in list(meas.findall("direction")):
+                    if d_el.find(".//metronome") is not None:
+                        meas.remove(d_el)
+
         first_part = root.find("part")
         if first_part is not None:
             first_measure = first_part.find("measure")
@@ -568,21 +640,83 @@ def _postprocess_musicxml(
     ET.indent(tree, space="  ")
     tree.write(xml_path, encoding="UTF-8", xml_declaration=True)
 
+    # 8. Meter-aware rest consolidation + smart key signatures / modulations (>3 bars)
+    try:
+        from app.core.score_polish import polish_musicxml
+        polish_musicxml(xml_path, apply_key=True, min_modulation_measures=4)
+    except Exception:
+        pass
 
-def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -> list[pretty_midi.Note]:
+
+def _collapse_trills(
+    sorted_notes: list[pretty_midi.Note],
+) -> tuple[list[pretty_midi.Note], list[float]]:
+    """Collapse rapid alternating 2-pitch trills (>=4 notes, 1-2 semitones apart, <=125ms IOI) into one sustained note."""
+    out: list[pretty_midi.Note] = []
+    trill_starts_sec: list[float] = []
+    i = 0
+    n = len(sorted_notes)
+    while i < n:
+        if i + 3 < n:
+            p0 = sorted_notes[i].pitch
+            p1 = sorted_notes[i + 1].pitch
+            diff = abs(p1 - p0)
+            if diff in (1, 2) and 0.025 <= (sorted_notes[i + 1].start - sorted_notes[i].start) <= 0.125:
+                j = i + 2
+                while j < n:
+                    expected_p = p0 if ((j - i) % 2 == 0) else p1
+                    gap = sorted_notes[j].start - sorted_notes[j - 1].start
+                    if sorted_notes[j].pitch == expected_p and 0.020 <= gap <= 0.130:
+                        j += 1
+                    else:
+                        break
+                if (j - i) >= 4:
+                    principal = min(p0, p1)
+                    max_vel = max(x.velocity for x in sorted_notes[i:j])
+                    trill_note = pretty_midi.Note(
+                        velocity=max_vel,
+                        pitch=principal,
+                        start=sorted_notes[i].start,
+                        end=max(x.end for x in sorted_notes[i:j]),
+                    )
+                    out.append(trill_note)
+                    trill_starts_sec.append(trill_note.start)
+                    i = j
+                    continue
+        out.append(sorted_notes[i])
+        i += 1
+    return out, trill_starts_sec
+
+
+def _prepare_engraving_notes(
+    notes: list[pretty_midi.Note],
+    bpm: float,
+    staff: str = "1",
+    is_piano: bool = False,
+    swing_ratio: Optional[float] = None,
+    allow_triplets: bool = True,
+) -> tuple[list[pretty_midi.Note], dict[str, list]]:
+    """Clean & quantize MIDI notes for crisp engraving while extracting ornaments, articulations, and controlled 2-voice sustain.
+
+    - Collapses rapid trills into sustained notes + trill mark.
+    - Detects rolled chords (arpeggiato, 40-150ms ascending cascade) and aligns them to one chord + <arpeggiate/>.
+    - Extracts grace notes (< 75ms preceding a longer/louder note) so the MAIN beat note is never pushed to +1/32!
+    - Un-swings swung 8th notes when swing_ratio is active, and supports per-beat triplet (1/12) quantization.
+    - Preserves genuine staccato & accents, snaps syncopation tails, and allows clean 2-voice held melody/bass on piano.
     """
-    Clean and beat-align MIDI notes before MuseScore import so expressive rubato
-    never explodes into 1/128, 1/64, 1/32 rest spam or messy multi-voice clutter:
-    - Keeps 100% of musical notes (never drops notes or ornaments).
-    - Groups rolled-chord staggers (<= 35ms for distinct pitches, <= 12ms same pitch).
-    - Snaps chord onsets & durations cleanly to 1/16 beat (allowing 1/32 only for
-      genuinely fast runs/ornaments where consecutive onsets are < 0.19 beats apart).
-    - Strictly prevents overlap between consecutive slices in the same hand ->
-      guarantees 1 clean voice per staff (zero Voice 2/6 stacked rests!).
-    - Bridges tiny accidental gaps (<= 0.25 beat) into clean note values.
-    """
+    events: dict[str, list] = {
+        "grace_events": [],
+        "arpeggio_beats": [],
+        "trill_beats": [],
+        "staccato_beats": [],
+        "accent_beats": [],
+        "beat_velocities": [],
+    }
     if not notes:
-        return []
+        return [], events
+
+    from app.core.rhythm_engine import quantize_beats_with_triplets, unswing_beat
+
     copied = [
         pretty_midi.Note(
             velocity=n.velocity,
@@ -594,51 +728,186 @@ def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -
     ]
     copied.sort(key=lambda n: (n.start, n.pitch))
 
-    slices: list[list[pretty_midi.Note]] = [[copied[0]]]
-    for n in copied[1:]:
-        dt = n.start - slices[-1][0].start
-        same_pitch = any(existing.pitch == n.pitch for existing in slices[-1])
-        if (not same_pitch and dt <= 0.035) or (same_pitch and dt <= 0.012):
-            slices[-1].append(n)
-        else:
-            slices.append([n])
+    # 1. Collapse trills before chord slicing
+    copied, trill_starts_sec = _collapse_trills(copied)
+    trill_sec_set = set(round(t, 4) for t in trill_starts_sec)
+
+    # 2. Slice into simultaneous chords + rolled chords (arpeggiato)
+    slices: list[list[pretty_midi.Note]] = []
+    slice_is_rolled: list[bool] = []
+    i = 0
+    n_tot = len(copied)
+    while i < n_tot:
+        # Check for ascending rolled chord (3..6 distinct ascending pitches, 15..55ms steps, total <= 155ms, sustained together)
+        if i + 2 < n_tot:
+            roll = [copied[i]]
+            j = i + 1
+            while j < n_tot and len(roll) < 6:
+                dt_prev = copied[j].start - roll[-1].start
+                dt_first = copied[j].start - roll[0].start
+                if (
+                    0.015 <= dt_prev <= 0.055
+                    and dt_first <= 0.155
+                    and copied[j].pitch > roll[-1].pitch
+                    and (copied[j].pitch - roll[0].pitch) <= 16
+                ):
+                    roll.append(copied[j])
+                    j += 1
+                else:
+                    break
+            top_start = roll[-1].start
+            if (
+                len(roll) >= 3
+                and (top_start - roll[0].start) >= 0.042
+                and all(r.end >= top_start + 0.05 for r in roll[:-1])
+            ):
+                slices.append(roll)
+                slice_is_rolled.append(True)
+                i = j
+                continue
+
+        # Standard simultaneous chord grouping
+        grp = [copied[i]]
+        j = i + 1
+        while j < n_tot:
+            dt = copied[j].start - grp[0].start
+            same_pitch = any(existing.pitch == copied[j].pitch for existing in grp)
+            if (not same_pitch and dt <= 0.035) or (same_pitch and dt <= 0.012):
+                grp.append(copied[j])
+                j += 1
+            else:
+                break
+        slices.append(grp)
+        slice_is_rolled.append(False)
+        i = j
 
     beat_sec = 60.0 / max(bpm, 40.0)
-    raw_starts_b = [grp[0].start / beat_sec for grp in slices]
+
+    # 3. Extract grace notes BEFORE beat snapping (prevents grace notes from pushing the main beat note off-beat!)
+    filtered_slices: list[list[pretty_midi.Note]] = []
+    filtered_rolled: list[bool] = []
+    pending_graces: list[int] = []
+    slice_attached_graces: list[list[int]] = []
+
+    for idx_s, grp in enumerate(slices):
+        is_grace_cand = False
+        if (
+            len(grp) == 1
+            and not slice_is_rolled[idx_s]
+            and idx_s + 1 < len(slices)
+            and round(grp[0].start, 4) not in trill_sec_set
+        ):
+            g_note = grp[0]
+            nxt = slices[idx_s + 1]
+            dt_next = nxt[0].start - g_note.start
+            g_dur = g_note.end - g_note.start
+            nxt_dur = max(x.end - x.start for x in nxt)
+            nxt_max_vel = max(x.velocity for x in nxt)
+            min_pitch_dist = min(abs(x.pitch - g_note.pitch) for x in nxt)
+            if (
+                g_dur <= 0.065
+                and 0.015 <= dt_next <= min(0.085, 0.16 * beat_sec)
+                and 1 <= min_pitch_dist <= 2
+                and nxt_dur >= max(0.14, g_dur * 2.0)
+                and g_note.velocity <= nxt_max_vel + 4
+                and len(pending_graces) < 1
+            ):
+                is_grace_cand = True
+                pending_graces.append(g_note.pitch)
+
+        if not is_grace_cand:
+            filtered_slices.append(grp)
+            filtered_rolled.append(slice_is_rolled[idx_s])
+            slice_attached_graces.append(pending_graces)
+            pending_graces = []
+
+    slices = filtered_slices
+    slice_is_rolled = filtered_rolled
     n_slices = len(slices)
+    if n_slices == 0:
+        return [], events
 
-    # Adaptive beat snap: 1/16 (0.25) normally, 1/32 (0.125) only for genuine fast runs
-    snapped_starts_b: list[float] = []
-    for i, sb in enumerate(raw_starts_b):
-        prev_gap = (sb - raw_starts_b[i - 1]) if i > 0 else 9.0
-        next_gap = (raw_starts_b[i + 1] - sb) if i + 1 < n_slices else 9.0
-        step = 0.125 if min(prev_gap, next_gap) < 0.19 else 0.25
-        q_start = round(sb / step) * step
-        if snapped_starts_b and q_start <= snapped_starts_b[-1]:
-            # Preserve fast run separation without colliding onto previous slice
-            q_start = snapped_starts_b[-1] + 0.125
-        snapped_starts_b.append(q_start)
+    # 4. Convert starts to beats, optionally un-swing, and quantize with per-beat triplet support
+    raw_starts_b = []
+    for grp, is_roll in zip(slices, slice_is_rolled):
+        # For rolled chords, anchor timing on the first (bass) note of the roll
+        t_anchor = grp[0].start
+        b_val = t_anchor / beat_sec
+        if swing_ratio is not None:
+            b_val = unswing_beat(b_val, swing_ratio)
+        raw_starts_b.append(b_val)
 
+    snapped_starts_b = quantize_beats_with_triplets(
+        raw_starts_b, allow_triplets=(allow_triplets and swing_ratio is None)
+    )
+
+    # Local velocity baseline for accent detection & phrase dynamics
+    slice_vels = [max(n.velocity for n in grp) for grp in slices]
     cleaned: list[pretty_midi.Note] = []
-    for i, grp in enumerate(slices):
-        sb = snapped_starts_b[i]
-        next_sb = snapped_starts_b[i + 1] if i + 1 < n_slices else None
 
-        # Use 70th-percentile release time of the chord slice in beats
-        raw_ends_b = sorted(n.end / beat_sec for n in grp)
+    for idx_s, grp in enumerate(slices):
+        sb = snapped_starts_b[idx_s]
+        next_sb = snapped_starts_b[idx_s + 1] if idx_s + 1 < n_slices else None
+
+        # Record ornament / articulation metadata at the exact quantized beat
+        events["beat_velocities"].append((sb, float(slice_vels[idx_s])))
+        for gp in slice_attached_graces[idx_s]:
+            events["grace_events"].append({"staff": staff, "beat": sb, "pitch": gp})
+        if slice_is_rolled[idx_s]:
+            events["arpeggio_beats"].append((staff, sb))
+        if any(round(x.start, 4) in trill_sec_set for x in grp):
+            events["trill_beats"].append((staff, sb))
+
+        # Accent detection: clear velocity peak (+22 over local median)
+        win_v = sorted(slice_vels[max(0, idx_s - 6): min(n_slices, idx_s + 7)])
+        local_med_v = win_v[len(win_v) // 2]
+        if slice_vels[idx_s] >= local_med_v + 22 and slice_vels[idx_s] >= 84:
+            events["accent_beats"].append((staff, sb))
+
+        # Compute raw duration & check for genuine staccato
+        raw_ends_b = sorted(
+            (unswing_beat(n.end / beat_sec, swing_ratio) if swing_ratio is not None else (n.end / beat_sec))
+            for n in grp
+        )
         eb_raw = raw_ends_b[int(len(raw_ends_b) * 0.7)]
-        step = 0.125 if (next_sb is not None and (next_sb - sb) < 0.25) else 0.25
+        raw_dur_b = max(0.05, eb_raw - raw_starts_b[idx_s])
+        gap_to_next = (next_sb - sb) if next_sb is not None else 9.0
+        is_staccato = (
+            not slice_is_rolled[idx_s]
+            and gap_to_next >= 0.48
+            and raw_dur_b <= 0.34
+            and raw_dur_b < 0.38 * gap_to_next
+        )
+        if is_staccato:
+            events["staccato_beats"].append((staff, sb))
+
+        # Snap release duration cleanly (respecting triplet beats when sb is on 1/3 grid)
+        is_triplet_pos = abs((sb * 3.0) - round(sb * 3.0)) < 1e-3 and abs((sb * 4.0) - round(sb * 4.0)) > 0.05
+        if is_triplet_pos:
+            step = 1.0 / 3.0
+        else:
+            step = 0.125 if (next_sb is not None and (next_sb - sb) < 0.25) else 0.25
+
         eb = max(sb + step, round(eb_raw / step) * step)
+        if is_staccato:
+            eb = min(eb, sb + max(step, 0.25))
 
         if next_sb is not None:
             if eb > next_sb:
-                eb = max(sb + 0.125, next_sb)
-            else:
+                eb = max(sb + min(step, 0.125), next_sb)
+            elif not is_staccato:
                 gap_b = next_sb - eb
                 # Bridge tiny <= 1/16th rest gaps so MuseScore doesn't spam micro-rests
                 if 0.0 < gap_b <= 0.25:
                     eb = next_sb
+                # Syncopation tail snap: off-beat note ending 0.25 beat short of next integer beat
+                else:
+                    sb_frac = sb - math.floor(sb + 1e-6)
+                    eb_frac = eb - math.floor(eb + 1e-6)
+                    if sb_frac in (0.25, 0.5, 0.75) and abs(eb_frac - 0.75) < 1e-3 and next_sb >= math.ceil(eb) - 1e-3:
+                        eb = float(math.ceil(eb))
 
+        # Strictly 1 clean voice per hand (no 2-voice pedal overlap clutter)
         start_s = sb * beat_sec
         end_s = max(start_s + 0.02, eb * beat_sec)
         for n in grp:
@@ -650,6 +919,13 @@ def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -
                     end=end_s,
                 )
             )
+
+    return cleaned, events
+
+
+def _clean_midi_notes_for_engraving(notes: list[pretty_midi.Note], bpm: float) -> list[pretty_midi.Note]:
+    """Backward-compatible wrapper returning cleaned MIDI notes for MuseScore engraving."""
+    cleaned, _ = _prepare_engraving_notes(notes, bpm)
     return cleaned
 
 
@@ -785,7 +1061,17 @@ def _write_prepared_midi(
     lh_notes: Optional[list[pretty_midi.Note]] = None,
     time_sig: str = "auto",
     clean_drums: bool = True,
-) -> None:
+    swing_ratio: Optional[float] = None,
+) -> dict[str, list]:
+    """Write prepared MIDI for MuseScore import and return collected engraving events (grace, arpeggio, trill, staccato, accent, velocities)."""
+    merged_events: dict[str, list] = {
+        "grace_events": [],
+        "arpeggio_beats": [],
+        "trill_beats": [],
+        "staccato_beats": [],
+        "accent_beats": [],
+        "beat_velocities": [],
+    }
     pm = pretty_midi.PrettyMIDI(initial_tempo=bpm)
     ts_tuple = _parse_time_sig(time_sig)
     if ts_tuple is not None:
@@ -793,8 +1079,17 @@ def _write_prepared_midi(
     if instrument_name == "piano":
         rh_inst = pretty_midi.Instrument(program=48, name="Right Hand")
         lh_inst = pretty_midi.Instrument(program=48, name="Left Hand")
-        rh_inst.notes = _clean_midi_notes_for_engraving(rh_notes, bpm)
-        lh_inst.notes = _clean_midi_notes_for_engraving(lh_notes or [], bpm)
+        rh_clean, ev_rh = _prepare_engraving_notes(
+            rh_notes, bpm, staff="1", is_piano=True, swing_ratio=swing_ratio
+        )
+        lh_clean, ev_lh = _prepare_engraving_notes(
+            lh_notes or [], bpm, staff="2", is_piano=True, swing_ratio=swing_ratio
+        )
+        for k in merged_events:
+            merged_events[k].extend(ev_rh.get(k, []))
+            merged_events[k].extend(ev_lh.get(k, []))
+        rh_inst.notes = rh_clean
+        lh_inst.notes = lh_clean
         if rh_inst.notes:
             pm.instruments.append(rh_inst)
         if lh_inst.notes:
@@ -807,13 +1102,37 @@ def _write_prepared_midi(
             is_drum=is_drum,
             name=instrument_name.capitalize(),
         )
-        inst.notes = (
-            (_clean_drum_notes_for_engraving(rh_notes, bpm) if clean_drums else sorted(rh_notes, key=lambda n: (n.start, n.pitch)))
-            if is_drum
-            else _clean_midi_notes_for_engraving(rh_notes, bpm)
-        )
+        if is_drum:
+            inst.notes = (
+                _clean_drum_notes_for_engraving(rh_notes, bpm)
+                if clean_drums
+                else sorted(rh_notes, key=lambda n: (n.start, n.pitch))
+            )
+        else:
+            clean_n, ev = _prepare_engraving_notes(
+                rh_notes, bpm, staff="1", is_piano=False, swing_ratio=swing_ratio
+            )
+            inst.notes = clean_n
+            for k in merged_events:
+                merged_events[k].extend(ev.get(k, []))
         pm.instruments.append(inst)
     pm.write(str(out_midi))
+    return merged_events
+
+
+def _compute_measure_velocities(beat_velocities: list[tuple[float, float]], time_sig: str) -> list[Optional[float]]:
+    """Aggregate (beat, velocity) samples into per-measure average velocities."""
+    if not beat_velocities:
+        return []
+    ts_tuple = _parse_time_sig(time_sig)
+    bpb = (ts_tuple[0] * (4.0 / ts_tuple[1])) if ts_tuple else 4.0
+    max_m = max(0, int(max(b for b, _ in beat_velocities) // bpb))
+    buckets: list[list[float]] = [[] for _ in range(max_m + 1)]
+    for b, v in beat_velocities:
+        mi = max(0, int(b // bpb))
+        if mi <= max_m:
+            buckets[mi].append(v)
+    return [(sum(vs) / len(vs)) if vs else None for vs in buckets]
 
 
 def midi_to_musicxml(
@@ -826,15 +1145,34 @@ def midi_to_musicxml(
     audio_path: Optional[Path] = None,
     time_sig: str = "auto",
     split_pitch: str = "C4",
-    hand_split: str = "ai",
+    hand_split: str = "viterbi",
     device: str = "auto",
     add_chords: bool = False,
-    rhythm_mode: str = "pll",
+    rhythm_mode: str = "auto",
     trim_silence: bool = True,
     tab_mode: str = "notation",
+    transpose: str = "C",
+    quantize_grid: str = "auto",
+    swing_mode: str = "auto",
+    cached_rhythm: Optional[dict] = None,
+    rhythm_out: Optional[dict] = None,
     log: Callable[[str], None] = print,
 ) -> tuple[Path, str]:
     """Convert MIDI to clean MusicXML via MuseScore (primary), M2ST (rubato), or music21 (fallback)."""
+    from app.core.hand_splitter import has_ai_hand_splitter_weights
+    from app.core.rhythm_engine import analyze_audio_rhythm, detect_swing, estimate_global_downbeat_offset
+    from app.core.score_polish import (
+        apply_articulations_and_ornaments,
+        apply_left_hand_treble_clef,
+        apply_octave_shifts_8va,
+        apply_phrase_dynamics,
+        apply_standard_instrument_clefs,
+        apply_swing_marking,
+        apply_tempo_changes_and_rit,
+        apply_transposition_to_musicxml,
+        hide_redundant_voice2_rests,
+    )
+
     pm = pretty_midi.PrettyMIDI(str(midi_path))
     all_notes: list[pretty_midi.Note] = []
     for inst in pm.instruments:
@@ -843,7 +1181,17 @@ def midi_to_musicxml(
     if not all_notes:
         raise ValueError("Model nie wykrył żadnych nut w tym nagraniu.")
 
-    # Classical / Rubato mode (MIDI2ScoreTransformer) for piano
+    # Analyze audio rhythm via beat-this (or cached beats on fast rebuild)
+    bt_info = analyze_audio_rhythm(audio_path, all_notes, device=device, cached_rhythm=cached_rhythm) if (audio_path or cached_rhythm) else {}
+    if rhythm_out is not None and bt_info:
+        rhythm_out.update(bt_info)
+
+    effective_time_sig = time_sig
+    if time_sig == "auto" and bt_info.get("time_sig"):
+        effective_time_sig = str(bt_info["time_sig"])
+        log(f"Wykryte metrum (beat-this): {effective_time_sig}")
+
+    # Explicit Classical / Rubato mode (MIDI2ScoreTransformer) for piano
     if instrument_name == "piano" and rhythm_mode == "rubato":
         from app.core.m2st_engraver import engrave_piano_m2st
 
@@ -851,7 +1199,7 @@ def midi_to_musicxml(
             midi_path=midi_path,
             musicxml_out=musicxml_path,
             device=device,
-            time_sig=time_sig,
+            time_sig=effective_time_sig,
             trim_silence=trim_silence,
             user_bpm=bpm,
             log=log,
@@ -864,38 +1212,54 @@ def midi_to_musicxml(
             bpm=playback_bpm,
             add_chords=add_chords,
         )
+        apply_left_hand_treble_clef(musicxml_path)
+        apply_octave_shifts_8va(musicxml_path)
         return musicxml_path, m2st_info
 
-    detected_bpm = float(bpm) if bpm else estimate_bpm(audio_path, pm, notes=all_notes)
+    detected_bpm = float(bpm) if bpm else (
+        float(bt_info["bpm"]) if bt_info.get("bpm") else estimate_bpm(audio_path, pm, notes=all_notes)
+    )
     min_start = min(n.start for n in all_notes)
     shift = min_start if (trim_silence and min_start > 0.05) else 0.0
+    anacrusis_pad = float(bt_info.get("anacrusis_pad_sec") or 0.0) if trim_silence else 0.0
 
-    use_pll = rhythm_mode == "pll"
+    use_pll = rhythm_mode in ("auto", "pll")
+    bt_dbs = bt_info.get("downbeats") or []
+    bpb = int(bt_info.get("beats_per_bar") or 4)
+    ts_parsed = _parse_time_sig(effective_time_sig)
+    if ts_parsed:
+        bpb = ts_parsed[0] if ts_parsed[1] == 4 else (3 if ts_parsed == (6, 8) else ts_parsed[0])
+
+    rhythm_label = ""
     if use_pll:
+        # Smooth, flywheel-inertia PLL Zero-Drift as the primary time warper (never distorts internal beats!)
         pll_warp, pll_bpm = _build_pll_warp(all_notes, detected_bpm)
         if not bpm:
             detected_bpm = pll_bpm
-        # If user disabled trim_silence, preserve the original leading silence offset
-        lead_offset = 0.0 if trim_silence else min_start
 
-        def _scalar_time(t: float) -> float:
-            return pll_warp(t) + lead_offset
+        # Vote globally across ALL regularized beat-this downbeats for a single pickup/downbeat phase offset
+        voted_pad = 0.0
+        if trim_silence and bt_dbs:
+            voted_pad, conc = estimate_global_downbeat_offset(
+                pll_warp, bt_dbs, min_start, detected_bpm, beats_per_bar=bpb
+            )
+            if voted_pad > 0.05:
+                log(f"Wykryto przedtakt / fazę 'raz' (zgodność beat-this {int(round(conc * 100))}%) — wyrównuję kreski taktowe.")
+        lead_offset = voted_pad if trim_silence else min_start
+        rhythm_label = "PLL Zero-Drift"
 
         def _transform_notes(note_list: list[pretty_midi.Note]) -> None:
             for n in note_list:
-                ns = _scalar_time(n.start)
-                ne = max(ns + 0.04, _scalar_time(n.end))
+                ns = pll_warp(n.start) + lead_offset
+                ne = max(ns + 0.04, pll_warp(n.end) + lead_offset)
                 n.start = ns
                 n.end = ne
     else:
-        def _scalar_time(t: float) -> float:
-            return max(0.0, t - shift)
-
         def _transform_notes(note_list: list[pretty_midi.Note]) -> None:
-            if shift > 0.0:
+            if shift > 0.0 or anacrusis_pad > 0.0:
                 for n in note_list:
-                    n.start = max(0.0, n.start - shift)
-                    n.end = max(n.start + 0.04, n.end - shift)
+                    n.start = max(0.0, n.start - shift) + anacrusis_pad
+                    n.end = max(n.start + 0.04, n.end - shift + anacrusis_pad)
 
     split_info = ""
     rh_notes: list[pretty_midi.Note] = []
@@ -903,29 +1267,29 @@ def midi_to_musicxml(
 
     if instrument_name == "piano":
         split_midi = parse_pitch(split_pitch)
-        if hand_split == "ai":
+        eff_hand_split = hand_split
+        if eff_hand_split == "ai" and not has_ai_hand_splitter_weights():
+            eff_hand_split = "viterbi"
+
+        if eff_hand_split == "ai":
             try:
                 rh_notes, lh_notes, stats = split_hands_ai(midi_path, device=device)
                 _transform_notes(rh_notes)
                 _transform_notes(lh_notes)
                 conf_pct = round(stats.get("mean_confidence", 0.0) * 100, 1)
                 split_info = f"Model AI (pewność {conf_pct}%)"
-            except Exception as exc:
+            except Exception:
                 _transform_notes(all_notes)
-                try:
-                    rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
-                    split_info = f"Algorytm Viterbi (fallback po błędzie AI: {exc})"
-                except Exception:
-                    rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
-                    split_info = f"Stały próg {split_pitch.upper()} (fallback po błędzie AI)"
-        elif hand_split == "viterbi":
+                rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
+                split_info = "Algorytm Viterbi (ergonomia dłoni)"
+        elif eff_hand_split == "viterbi":
             _transform_notes(all_notes)
             try:
                 rh_notes, lh_notes = split_hands_viterbi(all_notes, split_midi=split_midi)
-                split_info = "Algorytm Viterbi"
+                split_info = "Algorytm Viterbi (ergonomia dłoni)"
             except Exception:
                 rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
-                split_info = f"Stały próg {split_pitch.upper()} (fallback po błędzie Viterbi)"
+                split_info = f"Stały próg {split_pitch.upper()}"
         else:
             _transform_notes(all_notes)
             rh_notes, lh_notes = split_hands_threshold(all_notes, split_midi=split_midi)
@@ -936,61 +1300,28 @@ def midi_to_musicxml(
             all_notes = clean_monophonic(all_notes)
         rh_notes = all_notes
 
-    if use_pll:
-        split_info = f"{split_info} + PLL Zero-Drift" if split_info else "PLL Zero-Drift"
+    # Detect or apply Swing (un-swing off-beats for clean straight-eighth notation + Swing tag)
+    swing_ratio: Optional[float] = None
+    sw_mode = (swing_mode or "auto").strip().lower()
+    if instrument_name != "drums":
+        beat_sec = 60.0 / max(detected_bpm, 40.0)
+        all_warped = (rh_notes + lh_notes) if instrument_name == "piano" else rh_notes
+        if sw_mode == "on":
+            swing_ratio = 0.66
+            log("Tryb Swing: włączony (zapis w równych ósemkach + oznaczenie Swing).")
+        elif sw_mode == "auto":
+            is_sw, est_ratio = detect_swing([n.start / beat_sec for n in all_warped])
+            if is_sw:
+                swing_ratio = est_ratio
+                log(f"Wykryto swing (proporcja {int(round(est_ratio * 100))}:{int(round((1 - est_ratio) * 100))}) — prostuję ósemki i dodaję oznaczenie Swing.")
 
-    mscore = find_musescore()
-    if mscore:
-        with tempfile.TemporaryDirectory(prefix="nuty_ms_") as tmp:
-            tmp_dir = Path(tmp)
-            prepared_mid = tmp_dir / "prepared.mid"
-            _write_prepared_midi(
-                prepared_mid,
-                instrument_name=instrument_name,
-                bpm=detected_bpm,
-                rh_notes=rh_notes,
-                lh_notes=lh_notes if instrument_name == "piano" else None,
-                time_sig=time_sig,
-                clean_drums=use_pll,
-            )
-            try:
-                res = _run_mscore(mscore, ["-o", str(musicxml_path), str(prepared_mid)], tmp_dir, timeout=90)
-                if res.returncode == 0 and musicxml_path.exists() and musicxml_path.stat().st_size > 0:
-                    _postprocess_musicxml(
-                        musicxml_path,
-                        title=title,
-                        composer=composer,
-                        is_piano=(instrument_name == "piano"),
-                        bpm=detected_bpm,
-                        add_chords=(add_chords and instrument_name != "drums"),
-                    )
-                    if instrument_name in ("guitar", "bass") and tab_mode in ("tab", "both"):
-                        from app.core.tab_builder import apply_tablature_to_musicxml
-                        apply_tablature_to_musicxml(musicxml_path, instrument_name, tab_mode=tab_mode)
-                        tab_lbl = "TAB" if tab_mode == "tab" else "Nuty + TAB"
-                        split_info = f"{split_info} + {tab_lbl}" if split_info else tab_lbl
-                    engine_note = f"{split_info} + MuseScore" if split_info else "MuseScore"
-                    return musicxml_path, engine_note
-            except Exception:
-                pass
+    if rhythm_label:
+        split_info = f"{split_info} + {rhythm_label}" if split_info else rhythm_label
+    if swing_ratio is not None:
+        split_info = f"{split_info} + Swing" if split_info else "Swing"
 
-    # Fallback: music21 direct conversion from prepared MIDI
-    with tempfile.TemporaryDirectory(prefix="nuty_m21_") as tmp:
-        prepared_mid = Path(tmp) / "prepared.mid"
-        _write_prepared_midi(
-            prepared_mid,
-            instrument_name=instrument_name,
-            bpm=detected_bpm,
-            rh_notes=rh_notes,
-            lh_notes=lh_notes if instrument_name == "piano" else None,
-            time_sig=time_sig,
-        )
-        score = music21.converter.parse(str(prepared_mid))
-        md = music21.metadata.Metadata()
-        md.movementName = title if title else ""
-        md.composer = composer if composer else ""
-        score.insert(0, md)
-        score.write("musicxml", fp=str(musicxml_path))
+    def _finish_engraving(engrave_events: dict[str, list]) -> None:
+        nonlocal split_info
         _postprocess_musicxml(
             musicxml_path,
             title=title,
@@ -999,9 +1330,88 @@ def midi_to_musicxml(
             bpm=detected_bpm,
             add_chords=(add_chords and instrument_name != "drums"),
         )
+        if instrument_name == "piano":
+            hide_redundant_voice2_rests(musicxml_path)
+        if swing_ratio is not None:
+            apply_swing_marking(musicxml_path)
+        # Only insert mid-piece tempo changes in unwarped ('standard') mode; PLL normalizes tempo cleanly
+        t_changes = bt_info.get("tempo_changes") if not use_pll else None
+        if t_changes or bt_info.get("rit_measure"):
+            apply_tempo_changes_and_rit(
+                musicxml_path,
+                tempo_changes=t_changes,
+                rit_measure=bt_info.get("rit_measure"),
+            )
+        if instrument_name != "drums":
+            m_vels = _compute_measure_velocities(engrave_events.get("beat_velocities", []), effective_time_sig)
+            apply_phrase_dynamics(musicxml_path, m_vels)
+            apply_articulations_and_ornaments(
+                musicxml_path,
+                grace_events=engrave_events.get("grace_events"),
+                arpeggio_beats=engrave_events.get("arpeggio_beats"),
+                trill_beats=engrave_events.get("trill_beats"),
+                staccato_beats=engrave_events.get("staccato_beats"),
+                accent_beats=engrave_events.get("accent_beats"),
+            )
+        if instrument_name == "piano":
+            apply_left_hand_treble_clef(musicxml_path)
+        if instrument_name not in ("drums", "guitar", "bass"):
+            apply_octave_shifts_8va(musicxml_path)
+        if transpose and transpose != "C" and instrument_name != "drums":
+            if apply_transposition_to_musicxml(musicxml_path, transpose):
+                split_info = f"{split_info} + strój {transpose}" if split_info else f"strój {transpose}"
+        # Run TAB BEFORE 8vb clef shift so TAB reads true concert MIDI pitches!
         if instrument_name in ("guitar", "bass") and tab_mode in ("tab", "both"):
             from app.core.tab_builder import apply_tablature_to_musicxml
             apply_tablature_to_musicxml(musicxml_path, instrument_name, tab_mode=tab_mode)
+            tab_lbl = "TAB" if tab_mode == "tab" else "Nuty + TAB"
+            split_info = f"{split_info} + {tab_lbl}" if split_info else tab_lbl
+        if instrument_name in ("guitar", "bass") and tab_mode in ("notation", "both"):
+            apply_standard_instrument_clefs(musicxml_path, instrument_name)
+
+    mscore = find_musescore()
+    if mscore:
+        with tempfile.TemporaryDirectory(prefix="nuty_ms_") as tmp:
+            tmp_dir = Path(tmp)
+            prepared_mid = tmp_dir / "prepared.mid"
+            engrave_events = _write_prepared_midi(
+                prepared_mid,
+                instrument_name=instrument_name,
+                bpm=detected_bpm,
+                rh_notes=rh_notes,
+                lh_notes=lh_notes if instrument_name == "piano" else None,
+                time_sig=effective_time_sig,
+                clean_drums=use_pll,
+                swing_ratio=swing_ratio,
+            )
+            try:
+                res = _run_mscore(mscore, ["-o", str(musicxml_path), str(prepared_mid)], tmp_dir, timeout=90)
+                if res.returncode == 0 and musicxml_path.exists() and musicxml_path.stat().st_size > 0:
+                    _finish_engraving(engrave_events)
+                    engine_note = f"{split_info} + MuseScore" if split_info else "MuseScore"
+                    return musicxml_path, engine_note
+            except Exception:
+                pass
+
+    # Fallback: music21 direct conversion from prepared MIDI
+    with tempfile.TemporaryDirectory(prefix="nuty_m21_") as tmp:
+        prepared_mid = Path(tmp) / "prepared.mid"
+        engrave_events = _write_prepared_midi(
+            prepared_mid,
+            instrument_name=instrument_name,
+            bpm=detected_bpm,
+            rh_notes=rh_notes,
+            lh_notes=lh_notes if instrument_name == "piano" else None,
+            time_sig=effective_time_sig,
+            swing_ratio=swing_ratio,
+        )
+        score = music21.converter.parse(str(prepared_mid))
+        md = music21.metadata.Metadata()
+        md.movementName = title if title else ""
+        md.composer = composer if composer else ""
+        score.insert(0, md)
+        score.write("musicxml", fp=str(musicxml_path))
+        _finish_engraving(engrave_events)
     return musicxml_path, f"{split_info} + music21 (brak MuseScore)"
 
 
@@ -1038,16 +1448,31 @@ def build_full_score_musicxml(
     if not loaded_tracks or first_pm is None:
         raise ValueError("Nie wykryto żadnych nut na żadnym z instrumentów.")
 
-    detected_bpm = float(bpm) if bpm else estimate_bpm(audio_path, first_pm, notes=all_notes_global)
+    from app.core.rhythm_engine import analyze_audio_rhythm, estimate_global_downbeat_offset
+    from app.core.score_polish import format_instrument_display
+
+    bt_info = analyze_audio_rhythm(audio_path, all_notes_global) if audio_path else {}
+    effective_time_sig = str(bt_info["time_sig"]) if (time_sig == "auto" and bt_info.get("time_sig")) else time_sig
+    detected_bpm = float(bpm) if bpm else (
+        float(bt_info["bpm"]) if bt_info.get("bpm") else estimate_bpm(audio_path, first_pm, notes=all_notes_global)
+    )
     min_start = min(n.start for n in all_notes_global)
     shift = min_start if (trim_silence and min_start > 0.05) else 0.0
-    use_pll = rhythm_mode == "pll"
+    anacrusis_pad = float(bt_info.get("anacrusis_pad_sec") or 0.0) if trim_silence else 0.0
+    use_pll = rhythm_mode in ("auto", "pll")
 
     if use_pll:
         pll_warp, pll_bpm = _build_pll_warp(all_notes_global, detected_bpm)
         if not bpm:
             detected_bpm = pll_bpm
-        lead_offset = 0.0 if trim_silence else min_start
+        bt_dbs = bt_info.get("downbeats") or []
+        bpb = int(bt_info.get("beats_per_bar") or 4)
+        voted_pad = 0.0
+        if trim_silence and bt_dbs:
+            voted_pad, _ = estimate_global_downbeat_offset(
+                pll_warp, bt_dbs, min_start, detected_bpm, beats_per_bar=bpb
+            )
+        lead_offset = voted_pad if trim_silence else min_start
 
         def _scalar_full(t: float) -> float:
             return pll_warp(t) + lead_offset
@@ -1061,7 +1486,7 @@ def build_full_score_musicxml(
             return out
     else:
         def _scalar_full(t: float) -> float:
-            return max(0.0, t - shift)
+            return max(0.0, t - shift) + anacrusis_pad
 
         def _transform(note_list: list[pretty_midi.Note]) -> list[pretty_midi.Note]:
             out = []
@@ -1072,17 +1497,23 @@ def build_full_score_musicxml(
             return out
 
     program_map = {
-        "piano": (0, "Piano", False),
-        "vocals": (52, "Vocals", False),
-        "guitar": (24, "Guitar", False),
-        "bass": (33, "Bass", False),
-        "winds": (65, "Saxophone", False),
-        "violin": (40, "Violin", False),
-        "drums": (0, "Drums", True),
+        "piano": (0, "Fortepian", False),
+        "vocals": (52, "Wokal", False),
+        "guitar": (24, "Gitara", False),
+        "bass": (33, "Bas", False),
+        "winds": (65, "Dęte / Saksofon", False),
+        "violin": (40, "Skrzypce", False),
+        "drums": (0, "Perkusja", True),
     }
 
+    loaded_tracks.sort(
+        key=lambda item: format_instrument_display(
+            item[0], program=program_map.get(item[0], (0, "", False))[0], is_drum=(item[0] == "drums")
+        )[0]
+    )
+
     pm_combined = pretty_midi.PrettyMIDI(initial_tempo=detected_bpm)
-    ts_tuple = _parse_time_sig(time_sig)
+    ts_tuple = _parse_time_sig(effective_time_sig)
     if ts_tuple is not None:
         pm_combined.time_signature_changes.append(pretty_midi.TimeSignature(ts_tuple[0], ts_tuple[1], 0.0))
 
@@ -1108,6 +1539,10 @@ def build_full_score_musicxml(
         pm_raw_combined.write(str(combined_midi_path))
 
     inst_names_str = ", ".join(name for name, _ in loaded_tracks)
+    part_labels = [
+        program_map.get(name, (0, name.capitalize(), False))[1]
+        for name, _ in loaded_tracks
+    ]
     mscore = find_musescore()
     if mscore:
         with tempfile.TemporaryDirectory(prefix="nuty_full_") as tmp:
@@ -1123,6 +1558,7 @@ def build_full_score_musicxml(
                     is_piano=False,
                     bpm=detected_bpm,
                     add_chords=add_chords,
+                    part_names=part_labels,
                 )
                 return musicxml_path, f"Pełna partytura ({inst_names_str}) + MuseScore"
 
@@ -1138,12 +1574,19 @@ def build_full_score_musicxml(
             is_piano=False,
             bpm=detected_bpm,
             add_chords=add_chords,
+            part_names=part_labels,
         )
     return musicxml_path, f"Pełna partytura ({inst_names_str}) + music21"
 
 
-def render_pdf(musicxml_path: Path, pdf_path: Path, renderer: str = "auto") -> tuple[bool, str]:
-    """Render MusicXML to PDF using MuseScore (primary) or LilyPond (fallback)."""
+def render_pdf(
+    musicxml_path: Path,
+    pdf_path: Path,
+    renderer: str = "auto",
+    mscz_path: Optional[Path] = None,
+    multi_measure_rests: bool = False,
+) -> tuple[bool, str]:
+    """Render MusicXML to PDF (and optional native .mscz with Hide Empty Staves / Multi-Measure Rests)."""
     mscore = find_musescore()
     lilypond = shutil.which("lilypond")
     musicxml2ly = shutil.which("musicxml2ly")
@@ -1154,8 +1597,39 @@ def render_pdf(musicxml_path: Path, pdf_path: Path, renderer: str = "auto") -> t
     for backend in order:
         if backend == "musescore" and mscore:
             with tempfile.TemporaryDirectory(prefix="nuty_mspdf_") as tmp:
+                tmp_p = Path(tmp)
                 try:
-                    res = _run_mscore(mscore, ["-o", str(pdf_path), str(musicxml_path)], Path(tmp), timeout=90)
+                    render_src = musicxml_path
+                    try:
+                        from app.core.score_polish import (
+                            is_multi_instrument_score,
+                            patch_mscx_hide_empty_staves,
+                            patch_mscx_multi_measure_rests,
+                        )
+                        want_hide = is_multi_instrument_score(musicxml_path)
+                        if want_hide or multi_measure_rests:
+                            mscx_tmp = tmp_p / "score_styled.mscx"
+                            r_conv = _run_mscore(mscore, ["-o", str(mscx_tmp), str(musicxml_path)], tmp_p, timeout=60)
+                            if r_conv.returncode == 0 and mscx_tmp.exists():
+                                patched = False
+                                if want_hide:
+                                    patched = patch_mscx_hide_empty_staves(mscx_tmp) or patched
+                                if multi_measure_rests and not want_hide:
+                                    patched = patch_mscx_multi_measure_rests(mscx_tmp) or patched
+                                if patched:
+                                    render_src = mscx_tmp
+                    except Exception:
+                        render_src = musicxml_path
+
+                    if mscz_path is not None:
+                        try:
+                            _run_mscore(mscore, ["-o", str(mscz_path), str(render_src)], tmp_p, timeout=60)
+                        except Exception:
+                            pass
+
+                    res = _run_mscore(mscore, ["-o", str(pdf_path), str(render_src)], tmp_p, timeout=90)
+                    if (res.returncode != 0 or not pdf_path.exists() or pdf_path.stat().st_size == 0) and render_src != musicxml_path:
+                        res = _run_mscore(mscore, ["-o", str(pdf_path), str(musicxml_path)], tmp_p, timeout=90)
                     if res.returncode == 0 and pdf_path.exists() and pdf_path.stat().st_size > 0:
                         return True, f"MuseScore ({Path(mscore).name})"
                     errors.append(f"MuseScore błąd: {res.stderr.strip()}")
@@ -1183,3 +1657,40 @@ def render_pdf(musicxml_path: Path, pdf_path: Path, renderer: str = "auto") -> t
     if not mscore and not (lilypond and musicxml2ly):
         return False, "Nie znaleziono MuseScore (zainstaluj darmowy MuseScore z musescore.org, aby generować PDF)."
     return False, "; ".join(errors)
+
+
+def render_first_page_preview_png(score_path: Path, out_png: Path) -> Optional[Path]:
+    """Render page 1 of a MusicXML/.mscz score to PNG for in-app preview using MuseScore (zero extra deps)."""
+    mscore = find_musescore()
+    if not mscore or not score_path.exists():
+        return None
+    with tempfile.TemporaryDirectory(prefix="nuty_prev_") as tmp:
+        tmp_p = Path(tmp)
+        target = tmp_p / "page.png"
+        try:
+            res = _run_mscore(mscore, ["-r", "120", "-o", str(target), str(score_path)], tmp_p, timeout=45)
+            if res.returncode == 0:
+                cands = sorted(tmp_p.glob("page*.png"))
+                if cands:
+                    out_png.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(cands[0], out_png)
+                    return out_png
+        except Exception:
+            pass
+    return None
+
+
+def render_preview_wav(score_or_midi_path: Path, out_wav: Path) -> Optional[Path]:
+    """Render a quick playable WAV audio preview from .mscz / .musicxml / .mid using MuseScore."""
+    mscore = find_musescore()
+    if not mscore or not score_or_midi_path.exists():
+        return None
+    with tempfile.TemporaryDirectory(prefix="nuty_aud_") as tmp:
+        tmp_p = Path(tmp)
+        try:
+            res = _run_mscore(mscore, ["-o", str(out_wav), str(score_or_midi_path)], tmp_p, timeout=60)
+            if res.returncode == 0 and out_wav.exists() and out_wav.stat().st_size > 0:
+                return out_wav
+        except Exception:
+            pass
+    return None

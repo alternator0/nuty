@@ -16,8 +16,15 @@ from typing import Optional
 import customtkinter as ctk
 import torch
 
-from app.core.sheet_builder import find_musescore
-from app.core.transcribe import APP_ROOT, JobCancelledError, JobConfig, JobResult, run_pipeline
+from app.core.sheet_builder import find_musescore, render_first_page_preview_png, render_preview_wav
+from app.core.transcribe import (
+    APP_ROOT,
+    JobCancelledError,
+    JobConfig,
+    JobResult,
+    rebuild_sheet_from_cache,
+    run_pipeline,
+)
 from app.updater import apply_update, check_for_update, load_meta, restart_app
 
 
@@ -33,15 +40,28 @@ INSTRUMENT_OPTIONS = [
 ]
 
 HAND_SPLIT_OPTIONS = [
-    ("Model AI (BiLSTM + Transformer)", "ai"),
-    ("Algorytm Viterbi (ergonomia dłoni)", "viterbi"),
+    ("Algorytm Viterbi (ergonomia dłoni — domyślne)", "viterbi"),
     ("Stały próg (np. C4 / C3)", "threshold"),
+    ("Model AI (BiLSTM + Transformer)", "ai"),
 ]
 
 RHYTHM_MODE_OPTIONS = [
+    ("Automatyczny (beat-this: synkopy + rubato)", "auto"),
     ("Równy puls (PLL Zero-Drift)", "pll"),
     ("Klasyka / Rubato (MIDI2ScoreTransformer)", "rubato"),
     ("Standardowy (stałe BPM)", "standard"),
+]
+
+SWING_MODE_OPTIONS = [
+    ("Swing: Auto", "auto"),
+    ("Swing: Wł.", "on"),
+    ("Swing: Wył.", "off"),
+]
+
+SEPARATE_OPTIONS = [
+    ("Auto (AI wykrywa inne instrumenty w tle)", "auto"),
+    ("Zawsze (odseparuj BS-RoFormer)", "on"),
+    ("Wyłączona (czyste nagranie solo)", "off"),
 ]
 
 TIME_SIG_OPTIONS = [
@@ -56,6 +76,13 @@ TAB_MODE_OPTIONS = [
     ("Nuty (pięciolinia)", "notation"),
     ("Tylko tabulatura (TAB)", "tab"),
     ("Nuty + tabulatura (TAB)", "both"),
+]
+
+TRANSPOSE_OPTIONS = [
+    ("Strój C — brzmienie (domyślne)", "C"),
+    ("Strój B — klarnet B, trąbka B, saksofon tenor. (+2)", "Bb"),
+    ("Strój Es — saksofon altowy / baryton. (+9)", "Eb"),
+    ("Strój F — waltornia (+7)", "F"),
 ]
 
 MUSCRIPTOR_SIZE_OPTIONS = [
@@ -321,6 +348,8 @@ class NutyApp(ctk.CTk):
         self.last_result: Optional[JobResult] = None
         self.worker_thread: Optional[threading.Thread] = None
         self.cancel_event: Optional[threading.Event] = None
+        self._audio_proc: Optional[subprocess.Popen] = None
+        self._playing_audio: bool = False
 
         self._build_ui()
         self._setup_drag_and_drop()
@@ -503,25 +532,44 @@ class NutyApp(ctk.CTk):
             "Wybrane metrum jest wpisywane do MIDI oraz blokuje dekoder MIDI2ScoreTransformer.",
         )
 
-        # Row 2: Rhythm Mode (PLL / Rubato M2ST / Standard)
+        # Row 2: Rhythm Mode (Auto / PLL / Rubato M2ST / Standard) + Swing selector
         self.rhythm_lbl = ctk.CTkLabel(cfg_frame, text="Tryb rytmu:")
         self.rhythm_lbl.grid(row=2, column=0, padx=(12, 6), pady=6, sticky="w")
+        rhythm_box = ctk.CTkFrame(cfg_frame, fg_color="transparent")
+        rhythm_box.grid(row=2, column=1, columnspan=3, padx=(0, 12), pady=6, sticky="ew")
+        rhythm_box.grid_columnconfigure(0, weight=1)
         self.rhythm_mode_var = ctk.StringVar(value=RHYTHM_MODE_OPTIONS[0][0])
         self.rhythm_menu = ctk.CTkOptionMenu(
-            cfg_frame,
+            rhythm_box,
             values=[lbl for lbl, _ in RHYTHM_MODE_OPTIONS],
             variable=self.rhythm_mode_var,
             command=self._on_rhythm_mode_change,
         )
-        self.rhythm_menu.grid(row=2, column=1, columnspan=3, padx=(0, 12), pady=6, sticky="ew")
+        self.rhythm_menu.grid(row=0, column=0, sticky="ew", padx=(0, 6))
+        self.swing_mode_var = ctk.StringVar(value=SWING_MODE_OPTIONS[0][0])
+        self.swing_menu = ctk.CTkOptionMenu(
+            rhythm_box,
+            values=[lbl for lbl, _ in SWING_MODE_OPTIONS],
+            variable=self.swing_mode_var,
+            width=128,
+        )
+        self.swing_menu.grid(row=0, column=1)
         rhythm_tip = (
             "Sposób wyrównywania rytmu i taktów:\n"
-            "• Równy puls (PLL Zero-Drift) — usuwa dryf tempa w żywych nagraniach (pop, rock, filmowa),\n"
-            "• Klasyka / Rubato (MIDI2ScoreTransformer) — dla Chopina i ballad (pobiera wagi 372 MB przy 1. użyciu; sam dzieli ręce),\n"
-            "• Standardowy — stała siatka BPM bez korekty dryfu."
+            "• Automatyczny (zalecany) — kotwiczy rytm w bitach beat-this (zachowuje synkopy, triole, zmiany tempa i rit.),\n"
+            "• Równy puls (PLL Zero-Drift) — usuwa dryf tempa w żywych nagraniach,\n"
+            "• Klasyka / Rubato (MIDI2ScoreTransformer) — dla Chopina i ballad (wagi 372 MB),\n"
+            "• Standardowy — stała siatka BPM."
         )
         ToolTip(self.rhythm_lbl, rhythm_tip)
         ToolTip(self.rhythm_menu, rhythm_tip)
+        ToolTip(
+            self.swing_menu,
+            "Wykrywanie i zapis Swingu:\n"
+            "• Auto — automatycznie wykrywa swing, prostuje zapis do czystych ósemek i dopisuje 'Swing',\n"
+            "• Wł. — wymusza zapis swingowy,\n"
+            "• Wył. — zawsze proste podziały.",
+        )
 
         # Row 3: Piano Hand Split (dynamically shown/hidden)
         self.hand_lbl = ctk.CTkLabel(cfg_frame, text="Podział rąk:")
@@ -574,6 +622,26 @@ class NutyApp(ctk.CTk):
         ToolTip(self.tab_lbl, tab_tip)
         ToolTip(self.tab_menu, tab_tip)
 
+        # Row 3 (alternate): Wind / Brass Transposition selector (shown only for Winds)
+        self.transpose_lbl = ctk.CTkLabel(cfg_frame, text="Strój (dęte):")
+        self.transpose_lbl.grid(row=3, column=0, padx=(12, 6), pady=6, sticky="w")
+        self.transpose_var = ctk.StringVar(value=TRANSPOSE_OPTIONS[0][0])
+        self.transpose_menu = ctk.CTkOptionMenu(
+            cfg_frame,
+            values=[lbl for lbl, _ in TRANSPOSE_OPTIONS],
+            variable=self.transpose_var,
+        )
+        self.transpose_menu.grid(row=3, column=1, columnspan=3, padx=(0, 12), pady=6, sticky="ew")
+        tr_tip = (
+            "Transpozycja zapisu nutowego dla instrumentów dętych:\n"
+            "• C — zapis w brzmieniu (fortepianowy),\n"
+            "• B — klarnet B, trąbka B, saksofon tenorowy/sopranowy (+2 półtony),\n"
+            "• Es — saksofon altowy / barytonowy (+9 półtonów),\n"
+            "• F — waltornia (+7 półtonów)."
+        )
+        ToolTip(self.transpose_lbl, tr_tip)
+        ToolTip(self.transpose_menu, tr_tip)
+
         # Row 4: Output Folder
         ctk.CTkLabel(cfg_frame, text="Folder zapisu:").grid(row=4, column=0, padx=(12, 6), pady=(6, 10), sticky="w")
         self.out_dir_var = ctk.StringVar(value=str(_default_output_dir()))
@@ -589,7 +657,7 @@ class NutyApp(ctk.CTk):
         opt_frame.grid(row=3, column=0, padx=20, pady=6, sticky="ew")
         opt_frame.grid_columnconfigure((0, 1), weight=1)
 
-        self.separate_var = ctk.BooleanVar(value=False)
+        self.separate_mode_var = ctk.StringVar(value=SEPARATE_OPTIONS[0][0])
         self.restore_var = ctk.BooleanVar(value=False)
         self.chords_var = ctk.BooleanVar(value=False)
         self.use_muscriptor_var = ctk.BooleanVar(value=False)
@@ -605,19 +673,27 @@ class NutyApp(ctk.CTk):
         self.keep_audio_var = ctk.BooleanVar(value=False)
         self.trim_silence_var = ctk.BooleanVar(value=True)
 
-        self.sep_cb = ctk.CTkCheckBox(
-            opt_frame,
-            text="Separacja instrumentu z pełnego miksu (BS-RoFormer)",
-            variable=self.separate_var,
-            command=self._update_eta_label,
+        sep_row = ctk.CTkFrame(opt_frame, fg_color="transparent")
+        sep_row.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="ew")
+        sep_row.grid_columnconfigure(1, weight=1)
+        sep_lbl = ctk.CTkLabel(sep_row, text="Separacja tła (BS-RoFormer):")
+        sep_lbl.grid(row=0, column=0, padx=(0, 8), sticky="w")
+        self.sep_menu = ctk.CTkOptionMenu(
+            sep_row,
+            values=[lbl for lbl, _ in SEPARATE_OPTIONS],
+            variable=self.separate_mode_var,
+            command=lambda _: self._update_eta_label(),
         )
-        self.sep_cb.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="w")
-        ToolTip(
-            self.sep_cb,
-            "Zaznacz, jeśli w nagraniu gra wiele instrumentów (np. wokal, perkusja, gitara i pianino).\n"
-            "Model BS-RoFormer wytnie wybrany instrument przed odczytaniem nut.\n"
-            "(W trybie 'Wszystkie instrumenty' separacja 6-stemowa włącza się automatycznie).",
+        self.sep_menu.grid(row=0, column=1, sticky="ew")
+        sep_tip = (
+            "Czy wycinać instrument z wieloinstrumentalnego miksu:\n"
+            "• Auto (zalecane) — AI (AST) samo wykrywa, czy to czyste solo, czy grają inne instrumenty w tle\n"
+            "  (dodatkowo automatycznie odcina gadanie i oklaski na początku/końcu filmów z YouTube),\n"
+            "• Zawsze — zawsze uruchamia BS-RoFormer,\n"
+            "• Wyłączona — omija separację (najszybsze dla czystych nagrań solo)."
         )
+        ToolTip(sep_lbl, sep_tip)
+        ToolTip(self.sep_menu, sep_tip)
 
         rest_cb = ctk.CTkCheckBox(
             opt_frame,
@@ -717,19 +793,28 @@ class NutyApp(ctk.CTk):
         log_frame = ctk.CTkFrame(self)
         log_frame.grid(row=4, column=0, padx=20, pady=6, sticky="nsew")
         log_frame.grid_columnconfigure(0, weight=1)
-        log_frame.grid_rowconfigure(1, weight=1)
+        log_frame.grid_rowconfigure(2, weight=1)
+
+        self.progress_status_lbl = ctk.CTkLabel(
+            log_frame,
+            text="Gotowy do transkrypcji.",
+            font=ctk.CTkFont(size=12),
+            text_color="gray75",
+            anchor="w",
+        )
+        self.progress_status_lbl.grid(row=0, column=0, padx=12, pady=(8, 2), sticky="ew")
 
         self.progress_bar = ctk.CTkProgressBar(log_frame)
-        self.progress_bar.grid(row=0, column=0, padx=12, pady=(10, 6), sticky="ew")
+        self.progress_bar.grid(row=1, column=0, padx=12, pady=(2, 6), sticky="ew")
         self.progress_bar.set(0.0)
 
         self.log_box = ctk.CTkTextbox(
             log_frame,
-            height=130,
+            height=125,
             state="disabled",
             font=ctk.CTkFont(family="Consolas", size=12),
         )
-        self.log_box.grid(row=1, column=0, padx=12, pady=(0, 10), sticky="nsew")
+        self.log_box.grid(row=2, column=0, padx=12, pady=(0, 10), sticky="nsew")
 
         # --- Bottom Action Buttons ---
         btn_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -757,14 +842,53 @@ class NutyApp(ctk.CTk):
         )
         self.cancel_btn.grid(row=0, column=1, padx=4)
 
-        self.open_dir_btn = ctk.CTkButton(btn_frame, text="Folder", height=42, width=85, state="disabled", command=self._open_out_dir)
-        self.open_dir_btn.grid(row=0, column=2, padx=4)
+        self.open_dir_btn = ctk.CTkButton(btn_frame, text="Folder", height=42, width=72, state="disabled", command=self._open_out_dir)
+        self.open_dir_btn.grid(row=0, column=2, padx=3)
 
-        self.open_pdf_btn = ctk.CTkButton(btn_frame, text="PDF", height=42, width=75, state="disabled", command=self._open_pdf)
-        self.open_pdf_btn.grid(row=0, column=3, padx=4)
+        self.open_pdf_btn = ctk.CTkButton(btn_frame, text="PDF", height=42, width=60, state="disabled", command=self._open_pdf)
+        self.open_pdf_btn.grid(row=0, column=3, padx=3)
 
-        self.open_xml_btn = ctk.CTkButton(btn_frame, text="MuseScore", height=42, width=100, state="disabled", command=self._open_xml)
-        self.open_xml_btn.grid(row=0, column=4, padx=(4, 0))
+        self.open_xml_btn = ctk.CTkButton(btn_frame, text="MuseScore", height=42, width=92, state="disabled", command=self._open_xml)
+        self.open_xml_btn.grid(row=0, column=4, padx=(3, 0))
+
+        # Second row of quick post-generation tools: fast rebuild, page 1 preview, audio playback
+        tools_row = ctk.CTkFrame(btn_frame, fg_color="transparent")
+        tools_row.grid(row=1, column=0, columnspan=5, sticky="ew", pady=(6, 0))
+        self.rebuild_btn = ctk.CTkButton(
+            tools_row,
+            text="Przebuduj nuty (2 s)",
+            height=30,
+            width=155,
+            fg_color="#2a4d69",
+            state="disabled",
+            command=self._start_rebuild,
+        )
+        self.rebuild_btn.pack(side="left", padx=(0, 6))
+        ToolTip(
+            self.rebuild_btn,
+            "Przelicza sam zapis nutowy (PDF/MusicXML/MSCZ) z nowymi ustawieniami (akordy, metrum, swing, podział rąk, TAB)\n"
+            "w ok. 2-3 sekundy bez ponownego uruchamiania modeli AI!",
+        )
+        self.preview_btn = ctk.CTkButton(
+            tools_row,
+            text="Podgląd 1. str.",
+            height=30,
+            width=120,
+            fg_color="gray32",
+            state="disabled",
+            command=self._show_page1_preview,
+        )
+        self.preview_btn.pack(side="left", padx=(0, 6))
+        self.play_btn = ctk.CTkButton(
+            tools_row,
+            text="Odsłuch MIDI",
+            height=30,
+            width=118,
+            fg_color="gray32",
+            state="disabled",
+            command=self._toggle_audio_preview,
+        )
+        self.play_btn.pack(side="left")
 
         self.eta_label = ctk.CTkLabel(
             btn_frame,
@@ -773,7 +897,7 @@ class NutyApp(ctk.CTk):
             text_color="gray75",
             anchor="w",
         )
-        self.eta_label.grid(row=1, column=0, columnspan=5, sticky="w", pady=(6, 0))
+        self.eta_label.grid(row=2, column=0, columnspan=5, sticky="w", pady=(6, 0))
 
         self._on_instrument_change(self.instrument_var.get())
         self._on_hand_split_change(self.hand_split_var.get())
@@ -795,16 +919,22 @@ class NutyApp(ctk.CTk):
         if is_drums:
             self.chords_var.set(False)
         if is_all:
-            self.separate_var.set(True)
-            self.sep_cb.configure(state="disabled")
+            self.separate_mode_var.set(SEPARATE_OPTIONS[1][0])
+            self.sep_menu.configure(state="disabled")
         else:
-            self.sep_cb.configure(state="normal")
+            self.sep_menu.configure(state="normal")
         if inst_code in ("guitar", "bass"):
             self.tab_lbl.grid()
             self.tab_menu.grid()
         else:
             self.tab_lbl.grid_remove()
             self.tab_menu.grid_remove()
+        if inst_code == "winds":
+            self.transpose_lbl.grid()
+            self.transpose_menu.grid()
+        else:
+            self.transpose_lbl.grid_remove()
+            self.transpose_menu.grid_remove()
         self._update_eta_label()
 
     def _on_rhythm_mode_change(self, choice: str) -> None:
@@ -895,7 +1025,8 @@ class NutyApp(ctk.CTk):
         vram = hw["vram_gb"]
         cores = max(1, hw["cpu_cores"])
         inst_code = dict(INSTRUMENT_OPTIONS).get(self.instrument_var.get(), "piano")
-        use_sep = self.separate_var.get() or inst_code == "all"
+        sep_code = dict(SEPARATE_OPTIONS).get(self.separate_mode_var.get(), "auto")
+        use_sep = (sep_code != "off") or inst_code == "all"
         use_rest = self.restore_var.get()
         use_musc = self.use_muscriptor_var.get()
         msize = self.muscriptor_size
@@ -1018,7 +1149,9 @@ class NutyApp(ctk.CTk):
 
         inst_code = dict(INSTRUMENT_OPTIONS)[self.instrument_var.get()]
         split_code = dict(HAND_SPLIT_OPTIONS)[self.hand_split_var.get()]
-        rhythm_code = dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get(), "pll")
+        rhythm_code = dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get(), "auto")
+        swing_code = dict(SWING_MODE_OPTIONS).get(self.swing_mode_var.get(), "auto")
+        sep_code = dict(SEPARATE_OPTIONS).get(self.separate_mode_var.get(), "auto")
         ts_code = dict(TIME_SIG_OPTIONS).get(self.ts_var.get(), "auto")
         tab_code = dict(TAB_MODE_OPTIONS).get(self.tab_mode_var.get(), "notation")
 
@@ -1035,7 +1168,7 @@ class NutyApp(ctk.CTk):
             source=src,
             output_base_dir=Path(self.out_dir_var.get().strip() or str(_default_output_dir())),
             instrument=inst_code,
-            separate=self.separate_var.get(),
+            separate=sep_code,
             restore=self.restore_var.get(),
             title=self.title_var.get().strip(),
             composer=self.composer_var.get().strip(),
@@ -1043,8 +1176,10 @@ class NutyApp(ctk.CTk):
             split_pitch=self.split_pitch_var.get().strip() or "C4",
             time_sig=ts_code,
             rhythm_mode=rhythm_code,
+            swing_mode=swing_code,
             trim_silence=self.trim_silence_var.get(),
             tab_mode=tab_code,
+            transpose=(dict(TRANSPOSE_OPTIONS).get(self.transpose_var.get(), "C") if inst_code == "winds" else "C"),
             bpm=bpm_val,
             add_chords=self.chords_var.get(),
             use_muscriptor=use_muscriptor,
@@ -1053,6 +1188,7 @@ class NutyApp(ctk.CTk):
             keep_audio=self.keep_audio_var.get(),
         )
 
+        self._stop_audio_preview()
         self.last_result = None
         self.cancel_event = threading.Event()
         self.run_btn.configure(state="disabled", text="Przetwarzanie...")
@@ -1060,16 +1196,29 @@ class NutyApp(ctk.CTk):
         self.open_dir_btn.configure(state="disabled")
         self.open_pdf_btn.configure(state="disabled")
         self.open_xml_btn.configure(state="disabled")
+        self.rebuild_btn.configure(state="disabled")
+        self.preview_btn.configure(state="disabled")
+        self.play_btn.configure(state="disabled")
         self.progress_bar.set(0.0)
+        self.progress_status_lbl.configure(text="Uruchamianie...", text_color="gray85")
         self.log_box.configure(state="normal")
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
         ev = self.cancel_event
 
+        def _set_status(msg: str) -> None:
+            self.after(0, lambda m=msg: self.progress_status_lbl.configure(text=m))
+
         def _worker() -> None:
             try:
-                res = run_pipeline(cfg, log=self._append_log, progress=self._set_progress, cancel_event=ev)
+                res = run_pipeline(
+                    cfg,
+                    log=self._append_log,
+                    progress=self._set_progress,
+                    cancel_event=ev,
+                    status=_set_status,
+                )
                 self.after(0, lambda: self._on_success(res))
             except JobCancelledError:
                 self._append_log("Zadanie zostało anulowane.")
@@ -1084,19 +1233,40 @@ class NutyApp(ctk.CTk):
     def _on_success(self, res: JobResult) -> None:
         self.last_result = res
         self._reset_controls()
+        self.progress_status_lbl.configure(text="Gotowe!", text_color="#4caf50")
         self.open_dir_btn.configure(state="normal")
         self.open_xml_btn.configure(state="normal")
         if res.pdf_path and res.pdf_path.exists():
             self.open_pdf_btn.configure(state="normal")
-        messagebox.showinfo("Gotowe!", f"Nuty zostały zapisane w folderze:\n{res.output_dir}")
+        if res.cache_path and res.cache_path.exists():
+            self.rebuild_btn.configure(state="normal")
+        if find_musescore() and (res.mscz_path or res.musicxml_path):
+            self.preview_btn.configure(state="normal")
+            self.play_btn.configure(state="normal")
+        details = [f"Folder wyników:\n{res.output_dir}"]
+        meta_bits = []
+        if res.detected_key:
+            ks = res.detected_key + (f" (modulacje: {res.key_changes})" if res.key_changes > 0 else "")
+            meta_bits.append(f"Tonacja: {ks}")
+        if res.detected_bpm:
+            meta_bits.append(f"Tempo: {int(round(res.detected_bpm))} BPM")
+        if res.detected_time_sig:
+            meta_bits.append(f"Metrum: {res.detected_time_sig}")
+        if meta_bits:
+            details.append("\n" + " • ".join(meta_bits))
+        if res.part_dirs:
+            details.append(f"\nOsobne głosy ({len(res.part_dirs)}): podfolder instrumenty/")
+        messagebox.showinfo("Gotowe!", "\n".join(details))
 
     def _on_cancelled(self) -> None:
         self._reset_controls()
         self.progress_bar.set(0.0)
+        self.progress_status_lbl.configure(text="Anulowano.", text_color="#ffb74d")
 
     def _on_error(self, err: str) -> None:
         self._reset_controls()
         self.progress_bar.set(0.0)
+        self.progress_status_lbl.configure(text="Wystąpił błąd.", text_color="#ef5350")
         messagebox.showerror("Błąd transkrypcji", err)
 
     def _open_out_dir(self) -> None:
@@ -1108,8 +1278,175 @@ class NutyApp(ctk.CTk):
             _open_path(self.last_result.pdf_path)
 
     def _open_xml(self) -> None:
-        if self.last_result and self.last_result.musicxml_path:
+        if not self.last_result:
+            return
+        if self.last_result.mscz_path and self.last_result.mscz_path.exists():
+            _open_path(self.last_result.mscz_path)
+        elif self.last_result.musicxml_path:
             _open_path(self.last_result.musicxml_path)
+
+    def _start_rebuild(self) -> None:
+        if not self.last_result or not self.last_result.cache_path:
+            return
+        bpm_val: Optional[float] = None
+        bpm_txt = self.bpm_var.get().strip()
+        if bpm_txt and bpm_txt.lower() not in ("auto", "automatyczne"):
+            try:
+                bpm_val = float(bpm_txt.replace(",", "."))
+            except ValueError:
+                messagebox.showerror("Błędne tempo", "Tempo BPM musi być liczbą.")
+                return
+
+        inst_code = dict(INSTRUMENT_OPTIONS)[self.instrument_var.get()]
+        cfg = JobConfig(
+            source="",
+            output_base_dir=self.last_result.output_dir.parent,
+            instrument=inst_code,
+            title=self.title_var.get().strip(),
+            composer=self.composer_var.get().strip(),
+            hand_split=dict(HAND_SPLIT_OPTIONS)[self.hand_split_var.get()],
+            split_pitch=self.split_pitch_var.get().strip() or "C4",
+            time_sig=dict(TIME_SIG_OPTIONS).get(self.ts_var.get(), "auto"),
+            rhythm_mode=dict(RHYTHM_MODE_OPTIONS).get(self.rhythm_mode_var.get(), "auto"),
+            swing_mode=dict(SWING_MODE_OPTIONS).get(self.swing_mode_var.get(), "auto"),
+            trim_silence=self.trim_silence_var.get(),
+            tab_mode=dict(TAB_MODE_OPTIONS).get(self.tab_mode_var.get(), "notation"),
+            transpose=(dict(TRANSPOSE_OPTIONS).get(self.transpose_var.get(), "C") if inst_code == "winds" else "C"),
+            bpm=bpm_val,
+            add_chords=self.chords_var.get(),
+        )
+        out_dir = self.last_result.output_dir
+        self._stop_audio_preview()
+        self.run_btn.configure(state="disabled")
+        self.rebuild_btn.configure(state="disabled", text="Przebudowuję...")
+        self.progress_bar.set(0.1)
+
+        def _set_status(msg: str) -> None:
+            self.after(0, lambda m=msg: self.progress_status_lbl.configure(text=m))
+
+        def _worker() -> None:
+            try:
+                res = rebuild_sheet_from_cache(
+                    out_dir, cfg, log=self._append_log, progress=self._set_progress, status=_set_status
+                )
+                self.after(0, lambda: (
+                    self.rebuild_btn.configure(text="Przebuduj nuty (2 s)"),
+                    self._on_success(res),
+                ))
+            except Exception as exc:
+                self._append_log(f"\nBŁĄD przebudowy: {exc}")
+                self.after(0, lambda: (
+                    self.rebuild_btn.configure(state="normal", text="Przebuduj nuty (2 s)"),
+                    self._on_error(str(exc)),
+                ))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _show_page1_preview(self) -> None:
+        if not self.last_result:
+            return
+        score_src = (
+            self.last_result.mscz_path
+            if (self.last_result.mscz_path and self.last_result.mscz_path.exists())
+            else self.last_result.musicxml_path
+        )
+        if not score_src or not score_src.exists():
+            return
+        self.preview_btn.configure(state="disabled", text="Renderuję...")
+
+        def _worker() -> None:
+            png_out = self.last_result.output_dir / ".preview_p1.png"
+            rendered = render_first_page_preview_png(score_src, png_out)
+            self.after(0, lambda: self._open_preview_window(rendered))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _open_preview_window(self, png_path: Optional[Path]) -> None:
+        self.preview_btn.configure(state="normal", text="Podgląd 1. str.")
+        if not png_path or not png_path.exists():
+            messagebox.showwarning("Podgląd", "Nie udało się wygenerować podglądu 1. strony (sprawdź MuseScore).")
+            return
+        try:
+            from PIL import Image
+            img = Image.open(png_path)
+            max_w, max_h = 700, 860
+            img.thumbnail((max_w, max_h))
+            ctk_img = ctk.CTkImage(light_image=img, dark_image=img, size=img.size)
+            win = ctk.CTkToplevel(self)
+            win.title("Podgląd 1. strony nut")
+            win.geometry(f"{img.size[0] + 32}x{img.size[1] + 58}")
+            win.transient(self)
+            lbl = ctk.CTkLabel(win, image=ctk_img, text="")
+            lbl.image = ctk_img  # keep ref
+            lbl.pack(padx=12, pady=(12, 6))
+            ctk.CTkButton(win, text="Zamknij", width=110, command=win.destroy).pack(pady=(0, 10))
+        except Exception:
+            _open_path(png_path)
+
+    def _stop_audio_preview(self) -> None:
+        self._playing_audio = False
+        if sys.platform == "win32":
+            try:
+                import winsound
+                winsound.PlaySound(None, winsound.SND_PURGE)
+            except Exception:
+                pass
+        if self._audio_proc is not None and self._audio_proc.poll() is None:
+            try:
+                self._audio_proc.terminate()
+            except Exception:
+                pass
+        self._audio_proc = None
+        if hasattr(self, "play_btn"):
+            try:
+                self.play_btn.configure(text="Odsłuch MIDI")
+            except Exception:
+                pass
+
+    def _toggle_audio_preview(self) -> None:
+        if self._playing_audio:
+            self._stop_audio_preview()
+            return
+        if not self.last_result:
+            return
+        score_src = (
+            self.last_result.mscz_path
+            if (self.last_result.mscz_path and self.last_result.mscz_path.exists())
+            else (self.last_result.midi_path or self.last_result.musicxml_path)
+        )
+        if not score_src or not score_src.exists():
+            return
+        self.play_btn.configure(state="disabled", text="Przygotowuję...")
+
+        def _worker() -> None:
+            wav_out = self.last_result.output_dir / ".preview_audio.wav"
+            rendered = wav_out if (wav_out.exists() and wav_out.stat().st_mtime >= score_src.stat().st_mtime) else render_preview_wav(score_src, wav_out)
+            if not rendered or not rendered.exists():
+                self.after(0, lambda: (
+                    self.play_btn.configure(state="normal", text="Odsłuch MIDI"),
+                    messagebox.showwarning("Odsłuch", "Nie udało się wyrenderować odsłuchu WAV (wymagany MuseScore)."),
+                ))
+                return
+            self._playing_audio = True
+            self.after(0, lambda: self.play_btn.configure(state="normal", text="⏹ Stop odsłuch"))
+            try:
+                if sys.platform == "win32":
+                    import winsound
+                    winsound.PlaySound(str(rendered), winsound.SND_FILENAME | winsound.SND_ASYNC)
+                else:
+                    import shutil as _sh
+                    player = _sh.which("paplay") or _sh.which("aplay") or _sh.which("ffplay")
+                    if player:
+                        cmd = [player, "-nodisp", "-autoexit", str(rendered)] if "ffplay" in player else [player, str(rendered)]
+                        self._audio_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                        self._audio_proc.wait()
+                    else:
+                        _open_path(rendered)
+                    self.after(0, self._stop_audio_preview)
+            except Exception:
+                self.after(0, self._stop_audio_preview)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _check_updates(self, silent: bool = False) -> None:
         repo = (self.meta.get("github_repo") or "").strip()

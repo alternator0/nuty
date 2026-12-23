@@ -20,6 +20,15 @@ GUITAR_STRINGS = [
     (6, "E", 0, 2, 40),
 ]
 
+GUITAR_STRINGS_DROP_D = [
+    (1, "E", 0, 4, 64),
+    (2, "B", 0, 3, 59),
+    (3, "G", 0, 3, 55),
+    (4, "D", 0, 3, 50),
+    (5, "A", 0, 2, 45),
+    (6, "D", 0, 2, 38),
+]
+
 BASS_STRINGS = [
     (1, "G", 0, 2, 43),
     (2, "D", 0, 2, 38),
@@ -176,12 +185,41 @@ def _viterbi_fretboard(
     return [all_cands[t][idx] for t, idx in enumerate(path_idx)]
 
 
+def _get_part_clef_octave_shift(part_el: ET.Element) -> int:
+    """Read <clef-octave-change> on measure 1 (e.g. -1 for 8vb) -> semitone offset to concert pitch."""
+    m1 = part_el.find("measure")
+    if m1 is None:
+        return 0
+    txt = m1.findtext("attributes/clef/clef-octave-change")
+    if txt and txt.strip().lstrip("-").isdigit():
+        return int(txt.strip()) * 12
+    return 0
+
+
+def _detect_guitar_drop_d(part_el: ET.Element) -> bool:
+    """Return True if guitar pitches contain low D2 (38) or Eb2 (39) without lower bass notes."""
+    oct_shift = _get_part_clef_octave_shift(part_el)
+    pitches = []
+    for n in part_el.findall(".//note"):
+        mp = _note_elem_to_midi(n)
+        if mp is not None:
+            pitches.append(mp + oct_shift)
+    if not pitches:
+        return False
+    low_d_hits = sum(1 for p in pitches if p in (38, 39))
+    below_d = sum(1 for p in pitches if p < 38)
+    return low_d_hits >= 1 and below_d == 0
+
+
 def _convert_part_to_tab(
     part_el: ET.Element,
     strings: list[tuple[int, str, int, int, int]],
     max_fret: int,
+    tuning_label: str = "",
 ) -> None:
     """Transform a MusicXML <part> element in-place into a playable TAB staff."""
+    oct_shift = _get_part_clef_octave_shift(part_el)
+
     # 1. Collect all simultaneous note slices across all measures
     note_slices: list[list[ET.Element]] = []
     pitch_slices: list[list[int]] = []
@@ -203,15 +241,16 @@ def _convert_part_to_tab(
                     pitch_slices.append(cur_pitches)
                     cur_els, cur_pitches = [], []
                 continue
+            concert_p = midi_p + oct_shift
             if ch.find("chord") is not None and cur_els:
                 cur_els.append(ch)
-                cur_pitches.append(midi_p)
+                cur_pitches.append(concert_p)
             else:
                 if cur_els:
                     note_slices.append(cur_els)
                     pitch_slices.append(cur_pitches)
                 cur_els = [ch]
-                cur_pitches = [midi_p]
+                cur_pitches = [concert_p]
         if cur_els:
             note_slices.append(cur_els)
             pitch_slices.append(cur_pitches)
@@ -270,6 +309,14 @@ def _convert_part_to_tab(
                 if alter != 0:
                     ET.SubElement(st, "tuning-alter").text = str(alter)
                 ET.SubElement(st, "tuning-octave").text = str(octave)
+
+            if tuning_label:
+                direction = ET.Element("direction", {"placement": "above"})
+                dt = ET.SubElement(direction, "direction-type")
+                words = ET.SubElement(dt, "words", {"font-style": "italic", "font-size": "10"})
+                words.text = tuning_label
+                ins_idx = list(measure).index(attrs) + 1
+                measure.insert(ins_idx, direction)
         else:
             for c in clefs:
                 attrs.remove(c)
@@ -280,17 +327,9 @@ def apply_tablature_to_musicxml(
     instrument_name: str,
     tab_mode: str = "notation",
 ) -> None:
-    """Apply tablature ('tab' or 'both') to a Guitar or Bass MusicXML file in-place."""
+    """Apply tablature ('tab' or 'both') to a Guitar or Bass MusicXML file in-place (with auto Drop D detection)."""
     mode = (tab_mode or "notation").strip().lower()
     if mode not in ("tab", "both"):
-        return
-    if instrument_name == "guitar":
-        strings, max_fret = GUITAR_STRINGS, 22
-        part_label = "Guitar"
-    elif instrument_name == "bass":
-        strings, max_fret = BASS_STRINGS, 20
-        part_label = "Bass"
-    else:
         return
 
     tree = ET.parse(musicxml_path)
@@ -301,9 +340,22 @@ def apply_tablature_to_musicxml(
         return
 
     p1 = parts[0]
+    tuning_label = ""
+    if instrument_name == "guitar":
+        if _detect_guitar_drop_d(p1):
+            strings, max_fret = GUITAR_STRINGS_DROP_D, 22
+            tuning_label = "Strojenie: Drop D (D-A-D-G-B-E)"
+        else:
+            strings, max_fret = GUITAR_STRINGS, 22
+        part_label = "Guitar"
+    elif instrument_name == "bass":
+        strings, max_fret = BASS_STRINGS, 20
+        part_label = "Bass"
+    else:
+        return
 
     if mode == "tab":
-        _convert_part_to_tab(p1, strings, max_fret)
+        _convert_part_to_tab(p1, strings, max_fret, tuning_label=tuning_label)
     elif mode == "both":
         # Duplicate P1 as P2 (TAB staff) directly below standard notation P1
         p2 = copy.deepcopy(p1)
@@ -314,7 +366,7 @@ def apply_tablature_to_musicxml(
             for d in list(m.findall("direction")):
                 if d.find(".//metronome") is not None:
                     m.remove(d)
-        _convert_part_to_tab(p2, strings, max_fret)
+        _convert_part_to_tab(p2, strings, max_fret, tuning_label=tuning_label)
         root.append(p2)
 
         sp1 = part_list.find("score-part")

@@ -22,6 +22,12 @@ def _default_models_dir() -> Path:
 DEFAULT_CHECKPOINT_DIR = _default_models_dir()
 
 
+def has_ai_hand_splitter_weights(checkpoint_dir: Path | None = None) -> bool:
+    """Return True only if the optional BiLSTM + Transformer hand-splitter checkpoints exist locally."""
+    d = checkpoint_dir or DEFAULT_CHECKPOINT_DIR
+    return (d / "lstm.pt").exists() and (d / "transformer.pt").exists()
+
+
 def _group_chord_slices(
     notes: list[pretty_midi.Note],
     chord_window_sec: float = 0.035,
@@ -148,20 +154,26 @@ def split_hands_viterbi(
     notes: list[pretty_midi.Note],
     split_midi: int = 60,
     chord_window_sec: float = 0.035,
+    span_window_sec: float = 0.25,
 ) -> tuple[list[pretty_midi.Note], list[pretty_midi.Note]]:
-    """Ergonomic dynamic-programming (Viterbi) piano hand separator."""
+    """Ergonomic dynamic-programming (Viterbi) piano hand separator with a 250ms rolling hand-span window.
+
+    Tracks physical hand reach over rapid passages (<= 250ms) so ascending LH arpeggios crossing C4
+    stay cleanly in the left hand while RH holds higher melody notes, avoiding impossible >1-octave stretches.
+    """
     groups = _group_chord_slices(notes, chord_window_sec)
     if not groups:
         return [], []
 
-    all_candidates: list[list[tuple[int, float | None, float | None, float]]] = []
+    # Candidate: (split_idx, lh_c, rh_c, lh_min, lh_max, rh_min, rh_max, emission_cost)
+    all_candidates: list[list[tuple[int, float | None, float | None, int | None, int | None, int | None, int | None, float]]] = []
     slice_times: list[float] = []
 
     for group in groups:
         slice_times.append(group[0].start)
         pitches = [n.pitch for n in group]
         k = len(pitches)
-        cands: list[tuple[int, float | None, float | None, float]] = []
+        cands = []
 
         for s in range(k + 1):
             lh_p = pitches[:s]
@@ -170,32 +182,39 @@ def split_hands_viterbi(
 
             if lh_p:
                 lh_c = sum(lh_p) / len(lh_p)
+                lh_min, lh_max = lh_p[0], lh_p[-1]
                 if lh_c > split_midi + 2:
-                    cost += (lh_c - (split_midi + 2)) * 0.65
-                if lh_p[-1] > split_midi + 12:
-                    cost += (lh_p[-1] - (split_midi + 12)) * 1.5
+                    cost += (lh_c - (split_midi + 2)) * 0.55
+                if lh_max > split_midi + 12:
+                    cost += (lh_max - (split_midi + 12)) * 1.4
             else:
                 lh_c = None
+                lh_min = lh_max = None
 
             if rh_p:
                 rh_c = sum(rh_p) / len(rh_p)
+                rh_min, rh_max = rh_p[0], rh_p[-1]
                 if rh_c < split_midi - 2:
-                    cost += ((split_midi - 2) - rh_c) * 0.65
-                if rh_p[0] < split_midi - 12:
-                    cost += ((split_midi - 12) - rh_p[0]) * 1.5
+                    cost += ((split_midi - 2) - rh_c) * 0.55
+                if rh_min < split_midi - 12:
+                    cost += ((split_midi - 12) - rh_min) * 1.4
             else:
                 rh_c = None
+                rh_min = rh_max = None
 
-            cands.append((s, lh_c, rh_c, cost))
+            cands.append((s, lh_c, rh_c, lh_min, lh_max, rh_min, rh_max, cost))
 
         all_candidates.append(cands)
 
     n_slices = len(groups)
-    dp: list[list[tuple[float, int, float, float]]] = []
+    # DP state: (cost, prev_j, lh_c, rh_c, lh_win_min, lh_win_max, lh_t, rh_win_min, rh_win_max, rh_t)
+    dp: list[list[tuple[float, int, float, float, int, int, float, int, int, float]]] = []
     init_lh = float(split_midi - 9)
     init_rh = float(split_midi + 9)
+    t0 = slice_times[0]
+
     row0 = []
-    for s, lh_c, rh_c, em_cost in all_candidates[0]:
+    for s, lh_c, rh_c, lh_min, lh_max, rh_min, rh_max, em_cost in all_candidates[0]:
         c_lh = lh_c if lh_c is not None else init_lh
         c_rh = rh_c if rh_c is not None else init_rh
         start_bias = 0.0
@@ -203,51 +222,82 @@ def split_hands_viterbi(
             start_bias += abs(lh_c - init_lh) * 0.15
         if rh_c is not None:
             start_bias += abs(rh_c - init_rh) * 0.15
-        row0.append((em_cost + start_bias, -1, c_lh, c_rh))
+        row0.append((
+            em_cost + start_bias, -1, c_lh, c_rh,
+            lh_min if lh_min is not None else int(init_lh),
+            lh_max if lh_max is not None else int(init_lh),
+            t0 if lh_min is not None else -10.0,
+            rh_min if rh_min is not None else int(init_rh),
+            rh_max if rh_max is not None else int(init_rh),
+            t0 if rh_min is not None else -10.0,
+        ))
     dp.append(row0)
 
     for t in range(1, n_slices):
-        dt = max(0.04, slice_times[t] - slice_times[t - 1])
-        speed_weight = min(2.2, 0.35 / math.sqrt(dt))
+        now_t = slice_times[t]
+        dt = max(0.04, now_t - slice_times[t - 1])
+        speed_weight = min(2.4, 0.38 / math.sqrt(dt))
         prev_row = dp[t - 1]
         curr_row = []
 
-        for s, lh_c, rh_c, em_cost in all_candidates[t]:
+        for s, lh_c, rh_c, lh_min, lh_max, rh_min, rh_max, em_cost in all_candidates[t]:
             best_cost = float("inf")
-            best_prev = 0
-            best_lh = init_lh
-            best_rh = init_rh
+            best_state = None
 
-            for j, (prev_cost, _, prev_lh, prev_rh) in enumerate(prev_row):
+            for j, (prev_cost, _, prev_lh, prev_rh, p_lmin, p_lmax, p_lt, p_rmin, p_rmax, p_rt) in enumerate(prev_row):
                 trans = 0.0
                 new_lh = prev_lh
                 new_rh = prev_rh
+                n_lmin, n_lmax, n_lt = p_lmin, p_lmax, p_lt
+                n_rmin, n_rmax, n_rt = p_rmin, p_rmax, p_rt
 
-                if lh_c is not None:
+                if lh_c is not None and lh_min is not None and lh_max is not None:
                     jump = abs(lh_c - prev_lh)
                     trans += jump * speed_weight
                     if jump > 12:
-                        trans += (jump - 12) * 0.8
+                        trans += (jump - 12) * 0.9
+                    # 250ms rolling hand-span window check for LH
+                    if (now_t - p_lt) <= span_window_sec:
+                        comb_min = min(p_lmin, lh_min)
+                        comb_max = max(p_lmax, lh_max)
+                        roll_span = comb_max - comb_min
+                        if roll_span > 12:
+                            trans += (roll_span - 12) * 3.0
+                        n_lmin, n_lmax = comb_min, comb_max
+                    else:
+                        n_lmin, n_lmax = lh_min, lh_max
+                    n_lt = now_t
                     new_lh = lh_c
 
-                if rh_c is not None:
+                if rh_c is not None and rh_min is not None and rh_max is not None:
                     jump = abs(rh_c - prev_rh)
                     trans += jump * speed_weight
                     if jump > 12:
-                        trans += (jump - 12) * 0.8
+                        trans += (jump - 12) * 0.9
+                    # 250ms rolling hand-span window check for RH
+                    if (now_t - p_rt) <= span_window_sec:
+                        comb_min = min(p_rmin, rh_min)
+                        comb_max = max(p_rmax, rh_max)
+                        roll_span = comb_max - comb_min
+                        if roll_span > 12:
+                            trans += (roll_span - 12) * 3.0
+                        n_rmin, n_rmax = comb_min, comb_max
+                    else:
+                        n_rmin, n_rmax = rh_min, rh_max
+                    n_rt = now_t
                     new_rh = rh_c
 
+                # Penalize hand crossing
                 if new_lh > new_rh:
-                    trans += (new_lh - new_rh) * 2.5
+                    trans += (new_lh - new_rh) * 2.6
 
                 total = prev_cost + em_cost + trans
                 if total < best_cost:
                     best_cost = total
-                    best_prev = j
-                    best_lh = new_lh
-                    best_rh = new_rh
+                    best_state = (total, j, new_lh, new_rh, n_lmin, n_lmax, n_lt, n_rmin, n_rmax, n_rt)
 
-            curr_row.append((best_cost, best_prev, best_lh, best_rh))
+            assert best_state is not None
+            curr_row.append(best_state)
         dp.append(curr_row)
 
     best_last = min(range(len(dp[-1])), key=lambda i: dp[-1][i][0])
